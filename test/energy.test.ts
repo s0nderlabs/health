@@ -92,7 +92,7 @@ describe('burn mapping (cycle -> food day)', () => {
       cyc(3, local(2026, 11, 11, 2), local(2026, 11, 12, 1, 45), 3000),
     ]
     const m = burnByDay(cycles, ['2026-11-10'], { nowMs: now, rolloverHour: R, today })
-    expect(m.get('2026-11-10')).toEqual({ date: '2026-11-10', burn_kcal: 3100, coverage: 'full', reason: null, cycle_ids: [2] })
+    expect(m.get('2026-11-10')).toEqual({ date: '2026-11-10', burn_kcal: 3100, coverage: 'full', reason: null, cycle_ids: [2], cycle_hours: 24.5 })
   })
 
   test('a late-night split cycle is excluded (split_cycle), and its neighbour is partial', () => {
@@ -114,13 +114,13 @@ describe('burn mapping (cycle -> food day)', () => {
     expect(m.get('2026-11-05')).toMatchObject({ burn_kcal: 3000, reason: 'split_cycle', cycle_ids: [1, 2] })
   })
 
-  test('sleep after 04:00, unscored, no data', () => {
+  test('sleep after 04:00 is full coverage (the cycle is the waking day), unscored, no data', () => {
     const cycles = [
       cyc(1, local(2026, 11, 7, 6), local(2026, 11, 8, 6, 15), 3000), // fell asleep at 06:00, then 06:15
       cyc(2, local(2026, 11, 9, 2), local(2026, 11, 10, 2), null, 'PENDING_SCORE'),
     ]
     const m = burnByDay(cycles, ['2026-11-07', '2026-11-09', '2026-11-02'], { nowMs: now, rolloverHour: R, today })
-    expect(m.get('2026-11-07')).toMatchObject({ burn_kcal: 3000, coverage: 'partial', reason: 'sleep_after_0400' })
+    expect(m.get('2026-11-07')).toMatchObject({ burn_kcal: 3000, coverage: 'full', reason: null, cycle_hours: 24.25 })
     expect(m.get('2026-11-09')).toMatchObject({ burn_kcal: null, coverage: 'none', reason: 'unscored' })
     expect(m.get('2026-11-02')).toMatchObject({ burn_kcal: null, coverage: 'none', reason: 'unscored' })
   })
@@ -136,29 +136,50 @@ describe('burn mapping (cycle -> food day)', () => {
     expect(m2.get('2026-11-13')!.cycle_ids).toEqual([2])
   })
 
-  test('review: early sleepers (partial_day) get their own waking-day flag', () => {
+  test('review: days off the food day by ~5 h (partial_day) raise a flag', () => {
     const burns = new Map<string, DayBurn>()
     const days = Array.from({ length: 10 }, (_, i) => addDays('2026-11-01', i))
     days.forEach((d, i) =>
       burns.set(d, { date: d, burn_kcal: 3000, coverage: i < 5 ? 'partial' : 'full', reason: i < 5 ? 'partial_day' : null, cycle_ids: [i] }),
     )
-    expect(exclusionStats(days, burns).flag).toContain('before ~23:15')
+    expect(exclusionStats(days, burns).flag).toContain('5 of 10 baseline days had a WHOOP cycle more than ~5 h off')
   })
 
-  test('exclusion rate by reason + the waking-day flag above 30%', () => {
+  test('exclusion rate by reason + the partial_day flag above 30%', () => {
     const burns = new Map<string, DayBurn>()
     const days = Array.from({ length: 10 }, (_, i) => addDays('2026-11-01', i))
     days.forEach((d, i) =>
-      burns.set(d, { date: d, burn_kcal: 3000, coverage: i < 4 ? 'partial' : 'full', reason: i < 4 ? 'sleep_after_0400' : null, cycle_ids: [i] }),
+      burns.set(d, { date: d, burn_kcal: 3000, coverage: i < 4 ? 'partial' : 'full', reason: i < 4 ? 'partial_day' : null, cycle_ids: [i] }),
     )
     const s = exclusionStats(days, burns)
-    expect(s.excluded.sleep_after_0400).toBe(4)
+    expect(s.excluded.partial_day).toBe(4)
     expect(s.full).toBe(6)
-    expect(s.rate.sleep_after_0400).toBe(0.4)
-    expect(s.flag).toContain('waking day')
+    expect(s.rate.partial_day).toBe(0.4)
+    expect(s.flag).toContain('never calibrate')
     burns.set(days[0], { ...burns.get(days[0])!, coverage: 'full', reason: null })
     burns.set(days[1], { ...burns.get(days[1])!, coverage: 'full', reason: null })
     expect(exclusionStats(days, burns).flag).toBeNull() // 2 of 10
+  })
+  test('a late-sleep run (asleep 02:38 to 07:50, cycles 20 to 28 h) all calibrates', () => {
+    // Shape of a real upside-down week: onsets drift past 04:00 and back.
+    const now = local(2026, 11, 30, 12)
+    const cycles = [
+      cyc(1, local(2026, 11, 25, 2, 38), local(2026, 11, 26, 4, 52), 2141), // 26.2 h, ends past 04:00
+      cyc(2, local(2026, 11, 26, 4, 52), local(2026, 11, 27, 3, 54), 2623), // starts 52 min late
+      cyc(3, local(2026, 11, 27, 3, 54), local(2026, 11, 28, 7, 50), 2822), // 27.9 h
+      cyc(4, local(2026, 11, 28, 7, 50), local(2026, 11, 29, 3, 48), 1660), // 20 h, starts 3 h 50 late
+    ]
+    const days = ['2026-11-25', '2026-11-26', '2026-11-27', '2026-11-28']
+    const m = burnByDay(cycles, days, { nowMs: now, rolloverHour: R, today: '2026-11-30' })
+    days.forEach((d, i) => expect(m.get(d)).toMatchObject({ coverage: 'full', reason: null, cycle_ids: [i + 1] }))
+    expect(m.get('2026-11-28')!.cycle_hours).toBeCloseTo(19.97, 2)
+  })
+
+  test('still bounded: a cycle starting 5 h past the rollover is partial_day', () => {
+    const now = local(2026, 11, 14, 12)
+    const cycles = [cyc(1, local(2026, 11, 11, 9, 15), local(2026, 11, 12, 9, 15), 3000)]
+    const m = burnByDay(cycles, ['2026-11-11'], { nowMs: now, rolloverHour: R, today: '2026-11-14' })
+    expect(m.get('2026-11-11')).toMatchObject({ coverage: 'partial', reason: 'partial_day' })
   })
 })
 
@@ -574,10 +595,10 @@ describe('review fixes (Nov 16 2026)', () => {
 
   test('calibration numerator = intake over ALL complete days (same days as the slope); subset gap is flagged', () => {
     const window = { from: '2026-11-01', to: '2026-11-20' }
-    // Late nights (every 4th day) eat 3,300 and never get full coverage.
+    // Excluded days (every 4th) eat 3,300 and never get full coverage.
     const days = Array.from({ length: 20 }, (_, i) => ({ date: addDays('2026-11-01', i), kcal: i % 4 === 0 ? 3300 : 2300, complete: true }))
     const burns = new Map<string, DayBurn>(
-      days.map((d, i) => [d.date, { date: d.date, burn_kcal: 3000, coverage: i % 4 === 0 ? 'partial' : 'full', reason: i % 4 === 0 ? 'sleep_after_0400' : null, cycle_ids: [] }]),
+      days.map((d, i) => [d.date, { date: d.date, burn_kcal: 3000, coverage: i % 4 === 0 ? 'partial' : 'full', reason: i % 4 === 0 ? 'partial_day' : null, cycle_ids: [] }]),
     )
     const r = calibrate({ days, burns, window, slope: { central: 0, lo: 0, hi: 0 }, kcalPerKg: 7700, provisional: false, nowIso: 'x' })
     const c = r.cal!
@@ -609,6 +630,21 @@ describe('review fixes (Nov 16 2026)', () => {
     expect(b.energy.calibrated).toBe(false)
     expect(b.energy.calibration_issue).toContain('implausible factor')
     expect(h.meta.get('food_energy_calibration')).toBeUndefined()
+  })
+
+  test('mean burn is time-normalised: a 28 h + 20 h pair counts as two 24 h days', () => {
+    const window = { from: '2026-11-01', to: '2026-11-20' }
+    const days = Array.from({ length: 20 }, (_, i) => ({ date: addDays('2026-11-01', i), kcal: 2500, complete: true }))
+    // 28 h cycles burn 3,500, 20 h cycles 2,500: 6,000 over 48 h = 3,000 per 24 h.
+    const burns = new Map<string, DayBurn>(
+      days.map((d, i) => [d.date, { date: d.date, burn_kcal: i % 2 ? 2500 : 3500, coverage: 'full', reason: null, cycle_ids: [], cycle_hours: i % 2 ? 20 : 28 }]),
+    )
+    const c = computeCalibration({ days, burns, window, slope: { central: 0, lo: 0, hi: 0 }, kcalPerKg: 7700, provisional: false, nowIso: 'x' })!
+    expect(c.mean_burn_kcal).toBe(3000)
+    // Drop one 20 h day: the plain mean would drift up, the timed one stays put.
+    burns.set(days[1].date, { ...burns.get(days[1].date)!, coverage: 'partial', reason: 'partial_day' })
+    const c2 = computeCalibration({ days, burns, window, slope: { central: 0, lo: 0, hi: 0 }, kcalPerKg: 7700, provisional: false, nowIso: 'x' })!
+    expect(Math.abs(c2.mean_burn_kcal - 3000)).toBeLessThan(15) // plain mean would be 3,026
   })
 
   test('the factor band also carries the mean burn\'s sampling error', () => {
@@ -665,6 +701,33 @@ describe('review fixes (Nov 16 2026)', () => {
     expect(plain.energy.factor).toBe(b.energy.factor)
     expect(plain.energy.calibration!.computed_at).toBe(b.energy.calibration!.computed_at)
     expect(h.food.baseline({ refreshCalibration: true }).energy.factor).not.toBe(b.energy.factor)
+  })
+
+  test('a stored factor from before the per-24 h method is recomputed, not reused', async () => {
+    const h = harness(local(2026, 11, 21, 12), dailyCycles([2026, 10, 30], 23, 3000))
+    await seedHistory(h, [2026, 11, 21], 20, 2500, () => 80)
+    h.setNow(local(2026, 11, 21, 12))
+    const b = h.food.baseline({ refreshCalibration: true })
+    expect(b.energy.calibration!.method).toBe('per24h')
+    const { method: _m, ...old } = b.energy.calibration!
+    h.meta.set('food_energy_calibration', JSON.stringify({ ...old, factor: 0.7, computed_at: iso(local(2026, 11, 20, 12)) }))
+    const b2 = h.food.baseline()
+    expect(b2.energy.factor).toBe(b.energy.factor)
+    expect(JSON.parse(h.meta.get('food_energy_calibration')!).method).toBe('per24h')
+  })
+
+  test('the day balance puts a long or short cycle on the factor\'s 24 h scale', () => {
+    const cal = { factor: 0.8, factor_lo: 0.75, factor_hi: 0.85, n: 18, provisional: false } as never
+    const intake = { kcal: 2400, kcal_lo: 2200, kcal_hi: 2600, estimated: 3, pending: 0, complete: true }
+    const long = dayEnergy({ date: '2026-11-12', today: '2026-11-13', intake, cal,
+      burn: { date: '2026-11-12', burn_kcal: 3500, coverage: 'full', reason: null, cycle_ids: [1], cycle_hours: 28 } })
+    expect(long.burn_kcal).toBe(3500) // displayed raw
+    expect(long.balance_kcal).toBe(2400 - 2400) // 3,500 x 24 / 28 = 3,000, x 0.8
+    expect(long.note).toBe('WHOOP cycle ran 28.0 h, so the balance uses its 24 h share.')
+    const near = dayEnergy({ date: '2026-11-12', today: '2026-11-13', intake, cal,
+      burn: { date: '2026-11-12', burn_kcal: 3000, coverage: 'full', reason: null, cycle_ids: [1], cycle_hours: 23 } })
+    expect(near.note).toBeNull() // within 2 h of 24: scaled quietly
+    expect(near.balance_kcal).toBe(Math.round(2400 - (3000 * 24) / 23 * 0.8))
   })
 
   test('a provisional factor is flagged on the day contract', () => {

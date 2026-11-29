@@ -11,7 +11,7 @@ import { DB_PATH } from './config.js'
 import { existsSync } from 'fs'
 import { readPhotoFiles } from './photos.js'
 
-const VERSION = '0.23.0'
+const VERSION = '0.23.1'
 
 const INSTRUCTIONS = `
 health: WHOOP recovery, sleep, and strain as a live channel. The daemon on this
@@ -276,13 +276,13 @@ the target (maintenance minus the configured deficit) only once he agrees.
 ENERGY (day.energy on every day read; baseline.energy for the window).
 burn_kcal = WHOOP cycle energy mapped WHOLE onto the food day it overlaps most
 (no pro-rata split). coverage: full = one cycle lines up with the day; partial
-= it does not (reason in baseline.energy.days: split_cycle, sleep_after_0400,
+= it does not (reason in baseline.energy.days: split_cycle,
 partial_day, unscored, in_progress); none = no scored cycle. calibrated=false:
 report it as "Burned (WHOOP, uncalibrated)" next to intake and NEVER call the
 day a deficit or surplus (wrist kJ overstates; the raw gap is meaningless).
-calibrated=true: factor = measured maintenance / mean WHOOP burn over the same
-complete, fully covered days (expect < 1); balance_kcal = intake - burn x
-factor, negative = deficit, positive = surplus, always with its band
+calibrated=true: factor = measured maintenance / mean WHOOP burn per 24 h over the same
+complete, fully covered days (expect < 1); balance_kcal = intake - burn (on
+a 24 h scale; the note says when a long or short cycle was scaled) x factor, negative = deficit, positive = surplus, always with its band
 (balance_lo to balance_hi), e.g. "-450 deficit (-700 to -200)". so_far=true
 (today) = intake so far vs burn so far: say "so far", never project the day.
 No balance while a meal is still pending (its kcal is missing) or on a past

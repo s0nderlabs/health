@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.23.1 - 2026-11-30
+
+### Changed
+
+- **Late sleep no longer drops a day from the WHOOP calibration.** A WHOOP
+  cycle already runs from one sleep to the next and lands on the food day it
+  overlaps most, so sleep after 04:00 only shifts the window. The separate
+  30-minute gate (`sleep_after_0400`) is gone; a cycle more than about 5 h
+  off the food day is still `partial_day`.
+- **Calibration burn is per 24 h of cycle.** The factor's mean burn is total
+  kcal over total cycle hours x 24, so a 28 h cycle after a later night and
+  the 20 h one after it count as two normal days. The day balance applies the
+  factor on the same scale (the displayed burn stays the raw cycle kcal, and
+  the note says when a cycle ran 2 h or more off 24), and the baseline's
+  `energy.burn_kcal` uses it too. A factor stored by the old method is
+  recomputed on the next read instead of reused for up to a week. The MCP
+  instructions describe the 24 h scale.
+
 ## 0.23.0 - 2026-11-22
 
 ### Added

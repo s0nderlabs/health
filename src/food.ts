@@ -30,12 +30,14 @@ import {
 } from './meals.js'
 import {
   CALIBRATION_MAX_AGE_MS,
+  CALIBRATION_METHOD,
   balanceText,
   burnByDay,
   calibrate,
   dayBounds,
   dayEnergy,
   exclusionStats,
+  meanBurnPer24h,
   type Calibration,
   type CycleRec,
   type DayBurn,
@@ -1010,7 +1012,7 @@ export class FoodService {
     const burns = this.burnFor(dayList)
     const fullBurns = [...burns.values()]
       .filter((x) => x.coverage === 'full' && x.burn_kcal != null)
-      .map((x) => ({ date: x.date, kcal: x.burn_kcal! }))
+      .map((x) => ({ date: x.date, kcal: x.burn_kcal!, hours: x.cycle_hours ?? null }))
     const base = computeBaseline(intake, weights, fullBurns, {
       ...BASELINE_DEFAULTS,
       windowDays,
@@ -1119,7 +1121,7 @@ export class FoodService {
         factor_hi: cal?.factor_hi ?? null,
         calibration: cal,
         calibration_issue: calIssue,
-        burn_kcal: meanBurn.length ? Math.round(meanBurn.reduce((n, x) => n + x.kcal, 0) / meanBurn.length) : null,
+        burn_kcal: meanBurn.length ? Math.round(meanBurnPer24h(meanBurn)) : null, // per 24 h of cycle, the factor's own scale
         burn_days: meanBurn.length,
         coverage: exclusionStats(baselineDays, burns),
         days: rows,
@@ -1146,7 +1148,10 @@ export class FoodService {
       stored = null
     }
     const fresh =
-      stored != null && this.now() - Date.parse(stored.computed_at) < CALIBRATION_MAX_AGE_MS && !(stored.provisional && !provisional)
+      stored != null &&
+      stored.method === CALIBRATION_METHOD && // an older method's factor is recomputed, not reused
+      this.now() - Date.parse(stored.computed_at) < CALIBRATION_MAX_AGE_MS &&
+      !(stored.provisional && !provisional)
     if (fresh && !refresh) return { cal: stored, issue: null }
     const c = compute()
     if (c.cal) {
