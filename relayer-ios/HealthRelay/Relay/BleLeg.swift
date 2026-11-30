@@ -72,6 +72,11 @@ final class BleLeg: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     private var lastNotifyAt = Date.distantPast
     private var radioMode: RadioMode = .off
     private var anchorArmedAt = Date.distantPast
+    // status connected=true goes up once per link, and only when the band is
+    // actually streaming (notify subscribed or a first frame): a raw link
+    // connect used to read as "connected" in the daemon log before discovery
+    // had even proven it was a heart-rate band at all.
+    private var streamingReported = false
 
     override init() {
         super.init()
@@ -133,7 +138,11 @@ final class BleLeg: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     private func engage() {
         guard radioMode == .on, central.state == .poweredOn else { return }
         if let p = peripheral {
-            guard matchesFilter(p.name) else {
+            guard matchesFilter(p) else {
+                // Cancel too: a pending connect left armed on the wrong band
+                // would grab it the moment it advertises.
+                rlog("remembered \(p.name ?? "unnamed") is not \(Settings.shared.bandTarget); rescanning")
+                if p.state != .disconnected { central.cancelPeripheralConnection(p) }
                 peripheral = nil
                 startScan()
                 return
@@ -171,7 +180,29 @@ final class BleLeg: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         guard radioMode == .on, let p = peripheral, p.state == .connecting,
               Date().timeIntervalSince(anchorArmedAt) > 60 else { return }
         rlog("pending connect stale after \(Int(Date().timeIntervalSince(anchorArmedAt)))s, rescanning")
-        resetAndRescan(p)
+        // Immediate: this also runs on a hello 'ok' in the BACKGROUND, where a
+        // delayed scan may never fire before suspension (no anchor, no scan).
+        resetAndRescan(p, immediate: true)
+    }
+
+    /// The band pin changed (or the daemon says we hold the wrong band): a
+    /// held or pending band that fails the rule is dropped. Radio on: rescan
+    /// for the right one. Radio off (pause, yield): just forget it, the next
+    /// `on` scans. Idempotent; a matching band is left alone.
+    func enforceBandRule() {
+        guard let p = peripheral, !matchesFilter(p) else { return }
+        rlog("dropping \(p.name ?? "unnamed"): not \(Settings.shared.bandTarget)")
+        guard central.state == .poweredOn else {
+            peripheral = nil
+            streamingReported = false
+            return
+        }
+        if radioMode == .on {
+            resetAndRescan(p, immediate: true)
+        } else {
+            if p.state != .disconnected { central.cancelPeripheralConnection(p) }
+            peripheral = nil
+        }
     }
 
     func centralManagerDidUpdateState(_ c: CBCentralManager) {
@@ -188,6 +219,7 @@ final class BleLeg: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
             rlog("bluetooth state: \(c.state.rawValue) (waiting)")
             if peripheral != nil {
                 peripheral = nil
+                streamingReported = false
                 delegate?.bleStatus(connected: false, device: nil)
             }
             delegate?.blePhase(.waitingBluetooth)
@@ -200,7 +232,14 @@ final class BleLeg: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     func centralManager(_ c: CBCentralManager, willRestoreState dict: [String: Any]) {
         let restored = (dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral]) ?? []
         defer { delegate?.bleDidRestore() } // socket must come up even in background
-        guard let p = restored.first(where: { matchesFilter($0.name) }) else { return }
+        let pick = restored.first(where: { matchesFilter($0) })
+        // Anything else iOS kept for us (a stranger's band adopted before the
+        // pin existed) is released, never held in the background.
+        for other in restored where other.identifier != pick?.identifier && other.state != .disconnected {
+            rlog("restored \(other.name ?? "unnamed") is not \(Settings.shared.bandTarget); dropping it")
+            c.cancelPeripheralConnection(other)
+        }
+        guard let p = pick else { return }
         // A yield outranks restoration: if the system relaunched us holding
         // (or hunting) the band while a persisted disarm is active, that grab
         // is exactly what the yield exists to prevent: DROP it, stay dark.
@@ -220,7 +259,7 @@ final class BleLeg: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         p.delegate = self
         anchorArmedAt = Date()
         if p.state == .connected {
-            delegate?.bleStatus(connected: true, device: p.name)
+            // Status waits for the notify confirmation (or the first frame).
             delegate?.blePhase(.streaming(p.name ?? "band"))
             p.discoverServices([HR_SERVICE]) // re-arm notify if needed
         } else if p.state == .connecting {
@@ -229,20 +268,45 @@ final class BleLeg: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         // Any other state resolves through centralManagerDidUpdateState.
     }
 
-    private func matchesFilter(_ name: String?) -> Bool {
-        (name ?? "").uppercased().contains(Settings.shared.deviceFilter.uppercased())
+    /// Advertised local names by identifier: the Mac relay matches and reports
+    /// the ADVERTISED name, so the phone checks it too (a cached GAP name can
+    /// differ) and both legs agree on whether a band is his.
+    private var advNames: [UUID: String] = [:]
+
+    private func matchesFilter(_ p: CBPeripheral) -> Bool {
+        Settings.shared.matchesBand(p.name) || Settings.shared.matchesBand(advNames[p.identifier])
     }
 
-    private func resetAndRescan(_ p: CBPeripheral) {
+    /// The name reported to the daemon: the advertised one when known.
+    private func bandName(_ p: CBPeripheral) -> String? { advNames[p.identifier] ?? p.name }
+
+    /// The one place status connected=true leaves: once per link, for the
+    /// band we hold, after it proved it streams.
+    private func reportStreaming(_ p: CBPeripheral) {
+        guard !streamingReported, peripheral?.identifier == p.identifier else { return }
+        streamingReported = true
+        delegate?.bleStatus(connected: true, device: bandName(p))
+    }
+
+    /// `immediate` for paths that can run in the background (hello kick, pin
+    /// enforcement): a service-filtered scan keeps running across suspension,
+    /// a 2 s timer may not. The delay stays for the watchdog / failure paths,
+    /// where it spares CoreBluetooth a cancel-and-rescan churn.
+    private func resetAndRescan(_ p: CBPeripheral, immediate: Bool = false) {
         central.cancelPeripheralConnection(p)
         peripheral = nil
+        streamingReported = false
         delegate?.bleStatus(connected: false, device: nil)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.startScan() }
+        if immediate {
+            startScan()
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.startScan() }
+        }
     }
 
     private func startScan() {
         guard radioMode == .on, central.state == .poweredOn, peripheral == nil else { return }
-        rlog("scanning for \(Settings.shared.deviceFilter) (is Broadcast HR on in the WHOOP app?)")
+        rlog("scanning for \(Settings.shared.bandTarget) (is Broadcast HR on in the WHOOP app?)")
         delegate?.blePhase(.scanning)
         discovered.removeAll()
         // The service filter is mandatory for background scanning on iOS;
@@ -256,11 +320,11 @@ final class BleLeg: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
     private func pickAndConnect() {
         guard radioMode == .on, peripheral == nil else { return }
-        let matches = discovered.filter { matchesFilter($0.name) }
+        let matches = discovered.filter { matchesFilter($0) }
         guard let pick = matches.first else {
             if !discovered.isEmpty {
                 let seen = discovered.map { $0.name ?? "unnamed" }.joined(separator: ", ")
-                rlog("no \(Settings.shared.deviceFilter) device found (ignoring: \(seen)); still scanning")
+                rlog("no \(Settings.shared.bandTarget) device found (ignoring: \(seen)); still scanning")
             }
             let work = DispatchWorkItem { [weak self] in self?.pickAndConnect() }
             pickTimer = work
@@ -287,20 +351,37 @@ final class BleLeg: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
     func centralManager(_ c: CBCentralManager, didDiscover p: CBPeripheral,
                         advertisementData: [String: Any], rssi: NSNumber) {
+        if let local = advertisementData[CBAdvertisementDataLocalNameKey] as? String, !local.isEmpty {
+            advNames[p.identifier] = local
+        }
         if !discovered.contains(where: { $0.identifier == p.identifier }) {
-            rlog("found \(p.name ?? "unnamed") rssi \(rssi)")
+            rlog("found \(bandName(p) ?? "unnamed") rssi \(rssi)")
             discovered.append(p)
         }
     }
 
     func centralManager(_ c: CBCentralManager, didConnect p: CBPeripheral) {
-        rlog("connected to \(p.name ?? "unnamed")")
+        // A connect that completes for an attempt we already dropped (the pin
+        // rejected a stranger mid-connect): never subscribe, cut the link, or
+        // the stranger's band stays held and stops advertising for its owner.
+        guard let held = peripheral, held.identifier == p.identifier, matchesFilter(p) else {
+            rlog("connect completed for a dropped attempt (\(p.name ?? "unnamed")); cancelling")
+            c.cancelPeripheralConnection(p)
+            if peripheral?.identifier == p.identifier {
+                peripheral = nil
+                startScan()
+            }
+            return
+        }
+        rlog("connected to \(p.name ?? "unnamed"), discovering Heart Rate")
         central.stopScan()
-        delegate?.bleStatus(connected: true, device: p.name)
+        streamingReported = false // a fresh link reports again once it streams
         p.discoverServices([HR_SERVICE])
     }
 
     func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
+        // A stale attempt's failure must not clear the band we hold now.
+        if let cur = peripheral, cur.identifier != p.identifier { return }
         rlog("connect failed: \(error?.localizedDescription ?? "unknown")")
         connectGeneration += 1 // invalidate the pending connect-timeout
         peripheral = nil
@@ -310,8 +391,15 @@ final class BleLeg: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 
     func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
+        // A dropped band's late disconnect (a stranger cancelled by the pin,
+        // a restored extra) while we hold another: not our link, say nothing.
+        if let cur = peripheral, cur.identifier != p.identifier {
+            rlog("\(p.name ?? "unnamed") released (not the band we hold)")
+            return
+        }
         rlog("band disconnected\(error != nil ? " (\(error!.localizedDescription))" : "")")
         connectGeneration += 1
+        streamingReported = false
         delegate?.bleStatus(connected: false, device: nil)
         // Keep the reference. If the radio should be on, re-arm a pending
         // connect inside the disconnect wake window: it persists through
@@ -364,12 +452,18 @@ final class BleLeg: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         if let error = error {
             rlog("notify subscription failed (\(error.localizedDescription)), resetting")
             resetAndRescan(p)
+            return
         }
+        if ch.uuid == HR_MEASUREMENT, ch.isNotifying { reportStreaming(p) }
     }
 
     func peripheral(_ p: CBPeripheral, didUpdateValueFor ch: CBCharacteristic, error: Error?) {
         guard error == nil, let data = ch.value else { return }
+        // Only the band we hold: a frame racing the cancel of a dropped
+        // (wrong) band must never reach the daemon.
+        guard peripheral?.identifier == p.identifier else { return }
         lastNotifyAt = Date()
+        reportStreaming(p) // backstop: a restored link may never re-confirm notify
         delegate?.bleFrame(data)
     }
 }

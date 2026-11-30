@@ -47,7 +47,7 @@ export function loadConfig(): HealthConfig {
       poll_interval_minutes: parsed.poll_interval_minutes ?? DEFAULT_CONFIG.poll_interval_minutes,
       webhook: { ...DEFAULT_CONFIG.webhook, ...parsed.webhook },
       strava: { ...DEFAULT_CONFIG.strava, ...parsed.strava },
-      live: { ...DEFAULT_CONFIG.live, ...parsed.live },
+      live: { ...DEFAULT_CONFIG.live, ...parsed.live, band: resolveBandPin(parsed.live?.band) },
       plan_path: parsed.plan_path ?? DEFAULT_CONFIG.plan_path,
       food: { ...DEFAULT_CONFIG.food, ...parsed.food },
       money: {
@@ -67,6 +67,36 @@ export function loadConfig(): HealthConfig {
     }
   } catch {
     return structuredClone(DEFAULT_CONFIG)
+  }
+}
+
+/** live.band: a non-empty name (trimmed, at most 64 chars) or null. Anything
+ *  else is null: a malformed pin must fall back to the substring pick, never
+ *  to a pin no band can ever match (that would silence the live feed). */
+/** Longest band pin accepted (a WHOOP advertised name is ~16 characters). */
+export const BAND_PIN_MAX = 64
+
+export function resolveBandPin(v: unknown): string | null {
+  if (typeof v !== 'string') return null
+  const t = v.trim()
+  return t && t.length <= BAND_PIN_MAX ? t : null
+}
+
+/** The band pin from ONE read of the config file: ok=false when the file
+ *  does not parse (a half-saved hand edit), so the caller keeps the last
+ *  good pin instead of falling back to "no pin". Missing file = no pin. */
+export function readBandPin(): { ok: boolean; pin: string | null } {
+  let text: string
+  try {
+    text = readFileSync(CONFIG_PATH, 'utf8')
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? { ok: true, pin: null } : { ok: false, pin: null }
+  }
+  try {
+    const raw = JSON.parse(text) as { live?: { band?: unknown } }
+    return { ok: true, pin: resolveBandPin(raw?.live?.band) }
+  } catch {
+    return { ok: false, pin: null }
   }
 }
 

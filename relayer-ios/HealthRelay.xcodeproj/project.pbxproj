@@ -17,6 +17,7 @@
 		2D72059FBE4887B32FC38483 /* LiftMedia.swift in Sources */ = {isa = PBXBuildFile; fileRef = 25ED58599FA15C7CAC92E5EA /* LiftMedia.swift */; };
 		3C802DEEDB74EE65F631BEFB /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = DF2D996A0FBD15E16A4F283A /* Assets.xcassets */; };
 		436788EFD07D21B614DCB97F /* EndSessionIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = F9582FF7521F2BE06326B5A6 /* EndSessionIntent.swift */; };
+		450FB830A2A90277F0D67849 /* BandPinTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9583A68861D134902864B59 /* BandPinTests.swift */; };
 		4545C382505B7A2469BA1625 /* LiveView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FCEA0F403F414A3D81713AF0 /* LiveView.swift */; };
 		457A2BCAC5D39842C51B55BE /* PlanStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 225726ED5C2B1E6B7E6622FC /* PlanStore.swift */; };
 		45C270E66043569CAC04C650 /* BodyView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A99E745FF51DE29F39551DF9 /* BodyView.swift */; };
@@ -145,6 +146,7 @@
 		C442FDD2C035EFE5F8D0538B /* RouteStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RouteStore.swift; sourceTree = "<group>"; };
 		D12A901C97F9EE322B50EBBF /* HealthRelayUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = HealthRelayUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		D12D8692896312BACBF5B6C4 /* LiftClipsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiftClipsTests.swift; sourceTree = "<group>"; };
+		D9583A68861D134902864B59 /* BandPinTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BandPinTests.swift; sourceTree = "<group>"; };
 		DB37A401CD942EC5294C469F /* Quad100.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Quad100.swift; sourceTree = "<group>"; };
 		DF2D996A0FBD15E16A4F283A /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		E08F198C1EE9B23A027A7B79 /* LiftStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiftStore.swift; sourceTree = "<group>"; };
@@ -324,6 +326,7 @@
 		D506B519FA49DFD20EF0E307 /* HealthRelayTests */ = {
 			isa = PBXGroup;
 			children = (
+				D9583A68861D134902864B59 /* BandPinTests.swift */,
 				5CEA4427B5D68740F9EED8B4 /* FoodOutboxTests.swift */,
 				04713CCA1531C2A9D72081D5 /* LiftContractTests.swift */,
 			);
@@ -501,6 +504,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				450FB830A2A90277F0D67849 /* BandPinTests.swift in Sources */,
 				9A08911A3E28A9D37BFB91F8 /* FoodOutboxTests.swift in Sources */,
 				D719A4F704E5B0F7ECDCF0CC /* LiftContractTests.swift in Sources */,
 			);
@@ -651,7 +655,7 @@
 				CODE_SIGN_ENTITLEMENTS = HealthRelay/HealthRelay.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 15;
+				CURRENT_PROJECT_VERSION = 16;
 				DEVELOPMENT_TEAM = 4F2SRW2599;
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
 				INFOPLIST_FILE = HealthRelay/Info.plist;
@@ -660,7 +664,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.23.0;
+				MARKETING_VERSION = 0.24.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.s0nderlabs.HealthRelay;
 				PRODUCT_NAME = HealthRelay;
 				SDKROOT = iphoneos;
@@ -673,7 +677,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 15;
+				CURRENT_PROJECT_VERSION = 16;
 				DEVELOPMENT_TEAM = 4F2SRW2599;
 				INFOPLIST_FILE = HealthRelayWidgets/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -681,7 +685,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.23.0;
+				MARKETING_VERSION = 0.24.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.s0nderlabs.HealthRelay.widgets;
 				PRODUCT_NAME = HealthRelayWidgets;
 				SDKROOT = iphoneos;
@@ -698,7 +702,7 @@
 				CODE_SIGN_ENTITLEMENTS = HealthRelay/HealthRelay.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 15;
+				CURRENT_PROJECT_VERSION = 16;
 				DEVELOPMENT_TEAM = 4F2SRW2599;
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
 				INFOPLIST_FILE = HealthRelay/Info.plist;
@@ -707,7 +711,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.23.0;
+				MARKETING_VERSION = 0.24.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.s0nderlabs.HealthRelay;
 				PRODUCT_NAME = HealthRelay;
 				SDKROOT = iphoneos;
@@ -720,7 +724,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 15;
+				CURRENT_PROJECT_VERSION = 16;
 				DEVELOPMENT_TEAM = 4F2SRW2599;
 				INFOPLIST_FILE = HealthRelayWidgets/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -728,7 +732,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.23.0;
+				MARKETING_VERSION = 0.24.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.s0nderlabs.HealthRelay.widgets;
 				PRODUCT_NAME = HealthRelayWidgets;
 				SDKROOT = iphoneos;

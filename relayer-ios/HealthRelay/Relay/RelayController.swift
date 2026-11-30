@@ -16,6 +16,9 @@
 //                    arrives (no BLE wake source), orphaning the feed until
 //                    the next foreground. If the window expires with no
 //                    verdict, we self-resume before suspension.
+//   band {name}      the band pin (also "band" on ok/standdown/disarm):
+//                    exact-name match from then on; a held or pending band
+//                    that fails it is dropped and rescanned. null clears it.
 
 import Foundation
 import Combine
@@ -75,6 +78,10 @@ final class RelayController: ObservableObject, SocketLegDelegate, BleLegDelegate
     private var learnInFlight = false
     private var lastLearnAt: Date?
     private var socketFailures = 0
+    // The first verdict (ok / standdown / disarm) after a connect is the
+    // hello reply, which always states the pin: no 'band' there = no pin.
+    // Later standdown/disarm pushes may omit it, so only the reply clears.
+    private var awaitingHelloReply = false
 
     init() {
         socket.delegate = self
@@ -300,6 +307,7 @@ final class RelayController: ObservableObject, SocketLegDelegate, BleLegDelegate
         guard !Demo.active else { return }
         socketConnected = true
         socketFailures = 0
+        awaitingHelloReply = true
         sendBattery() // hello carries caps; this completes the dual-up gate
         // A plan_updated push only reaches CURRENTLY-connected relayers, so a
         // plan rewritten during a socket blip would be missed while the app
@@ -340,14 +348,43 @@ final class RelayController: ObservableObject, SocketLegDelegate, BleLegDelegate
         }
     }
 
+    /// Adopt the daemon's band pin (nil clears it) and hold the radio to it:
+    /// a held or pending band that no longer matches is dropped and rescanned.
+    private func applyBandPin(_ raw: String?) {
+        let pin = BandMatch.normalizedPin(raw)
+        let settings = Settings.shared
+        if pin != settings.bandPin {
+            rlog(pin.map { "daemon: band pinned to \($0)" } ?? "daemon: band pin cleared (matching \(settings.deviceFilter))")
+            settings.bandPin = pin
+        }
+        ble.enforceBandRule() // also for a repeat: the daemon saw us on the wrong band
+    }
+
     func socketCommand(_ type: String, payload: [String: Any]) {
         guard !Demo.active else { return }
+        if ["ok", "standdown", "disarm"].contains(type) {
+            if let band = payload["band"] as? String {
+                applyBandPin(band)
+            } else if awaitingHelloReply {
+                applyBandPin(nil)
+            }
+            awaitingHelloReply = false
+        }
         switch type {
+        case "band":
+            // Pin changed daemon-side, or our status named a band that is not
+            // the pinned one. name null = pin cleared.
+            applyBandPin(payload["name"] as? String)
         case "ok":
             // Also the rearm backstop: a hello answered 'ok' means no yield
             // is active, so any persisted disarm is stale.
             YieldState.clear()
             applyMode(.active)
+            // A backgrounded phone never sees the foreground kick(): the
+            // hello reply is its wake, so a pending connect stuck on a
+            // rotated identifier (or a band that stopped broadcasting) trades
+            // itself for a fresh scan here without the app being opened.
+            ble.kick()
         case "standdown":
             pauseSafety?.cancel()
             YieldState.clear() // daemon verdicts outrank a stale yield

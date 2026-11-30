@@ -15,7 +15,8 @@ func rlog(_ msg: String) {
 protocol SocketLegDelegate: AnyObject {
     func socketDidConnect()
     func socketDidDisconnect(reason: String)
-    /// Any server message: ok, standdown, resume, pause, plan_updated, *_ack.
+    /// Any server message: ok, standdown, resume, pause, band, plan_updated,
+    /// *_ack. ok/standdown/disarm may carry the band pin ("band").
     func socketCommand(_ type: String, payload: [String: Any])
 }
 
@@ -117,12 +118,15 @@ final class SocketLeg: NSObject, URLSessionWebSocketDelegate {
         connected = true
         backoff = 1
         rlog("socket up")
+        // device = the band we hold; left out when we hold none (the daemon
+        // reads it as the held band after a restart, so no placeholder).
         var hello: [String: Any] = [
             "type": "hello", "source": "phone",
-            "device": deviceName ?? "iphone", "transport": transport,
+            "transport": transport,
             "caps": ["release", "battery", "disarm"],
             "app_version": Signing.appVersion,
         ]
+        if let d = deviceName { hello["device"] = d }
         // The sideload clock rides up so the daemon reports the real expiry
         // instead of inferring it from when the phone was last seen.
         if let until = Signing.signedUntilISO { hello["signed_until"] = until }

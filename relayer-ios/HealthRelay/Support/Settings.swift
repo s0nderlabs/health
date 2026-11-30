@@ -17,6 +17,24 @@ enum LiftTransport: String, CaseIterable, Codable {
     var detail: String { self == .host ? "https :8443" : "http :\(Settings.liftTailnetPort)" }
 }
 
+/// The band match rule, shared with the daemon and the mac relay: with a pin,
+/// only the advertised name equal to it (both trimmed, case-insensitive);
+/// without one, the old rule (name contains the filter). Pure, so tested.
+enum BandMatch {
+    static func normalizedPin(_ pin: String?) -> String? {
+        guard let t = pin?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return nil }
+        return t
+    }
+
+    static func matches(_ name: String?, pin: String?, filter: String) -> Bool {
+        if let pin = normalizedPin(pin) {
+            guard let n = name?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+            return n.uppercased() == pin.uppercased()
+        }
+        return (name ?? "").uppercased().contains(filter.uppercased())
+    }
+}
+
 final class Settings: ObservableObject {
     static let shared = Settings()
 
@@ -33,6 +51,22 @@ final class Settings: ObservableObject {
     /// BLE name filter for the band (matches the mac relayer's default).
     @Published var deviceFilter: String {
         didSet { UserDefaults.standard.set(deviceFilter, forKey: "device_filter") }
+    }
+
+    /// The daemon's band pin (config.live.band), pushed in hello replies and
+    /// 'band' messages. Set, it replaces the substring filter with an exact
+    /// name match: a gym full of WHOOP bands once handed us a stranger's.
+    /// Persisted so a background relaunch (state restoration) honours it
+    /// before the socket is even up. nil = no pin, the filter applies.
+    @Published var bandPin: String? {
+        didSet { UserDefaults.standard.set(bandPin, forKey: "band_pin") }
+    }
+
+    /// What the radio is hunting, for logs and the scanning screen.
+    var bandTarget: String { bandPin ?? deviceFilter }
+
+    func matchesBand(_ name: String?) -> Bool {
+        BandMatch.matches(name, pin: bandPin, filter: deviceFilter)
     }
 
     /// The Mac's tailnet IPv4 (`tailscale ip -4`). Set: every daemon request
@@ -80,6 +114,7 @@ final class Settings: ObservableObject {
         host = UserDefaults.standard.string(forKey: "daemon_host") ?? ""
         token = Keychain.get("daemon_token") ?? ""
         deviceFilter = UserDefaults.standard.string(forKey: "device_filter") ?? "WHOOP"
+        bandPin = BandMatch.normalizedPin(UserDefaults.standard.string(forKey: "band_pin"))
         tailnetIP = UserDefaults.standard.string(forKey: "daemon_ip") ?? ""
         tailnetIPSource = UserDefaults.standard.string(forKey: "daemon_ip_source") ?? ""
     }

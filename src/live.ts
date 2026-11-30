@@ -7,9 +7,14 @@
 // Protocol (JSON per message):
 //   relayer -> daemon:
 //     {type:'hello', source:'mac'|'phone', device?, transport?, caps?:[...]}
-//         -> {type:'ok'} | {type:'standdown'}
+//         -> {type:'ok', band?} | {type:'standdown', band?} | {type:'disarm', until, band?}
+//            band = the pinned band name (config live.band), omitted when unpinned
 //     {type:'hr', ts:<ISO|epoch-ms>, raw:<base64>}      (buffered frames replay with original ts)
 //     {type:'status', connected:bool, device?, rssi?, transport?}
+//         connected:true + device = Heart Rate notify is SUBSCRIBED (streaming),
+//         not the raw link connect; connected:false carries no device. Older
+//         builds send connected:true at the link connect: harmless, frames
+//         and the pin guard below still tell the truth.
 //     {type:'transport', transport:'wifi'|'cellular'}   (network path changed)
 //     {type:'battery', level:0..1, charging:bool}       (phone power state changed)
 //     {type:'steps', samples:[{uuid,start,end,count}], batch?}  -> {type:'steps_ack', received, added, batch?}
@@ -42,6 +47,15 @@
 //                                 armed, so a leg that missed the one-shot
 //                                 rearm (socket down at reclaim) self-heals on
 //                                 its next reconnect.
+//     {type:'band', name:string|null}
+//                                 the band pin: sent to every leg when config
+//                                 live.band changes, and to one leg whose status
+//                                 reports a band that is not the pin. A pinned
+//                                 relayer adopts only a band whose trimmed name
+//                                 equals the pin (case-insensitive), drops a
+//                                 held/pending one that does not, and rescans;
+//                                 null = back to the "name contains WHOOP" pick.
+//                                 Old builds ignore it (unknown type).
 //     {type:'plan_updated'}       the workout plan file changed; refetch GET /plan
 //     {type:'meals_updated', date} the food log changed (an estimate landed, a
 //                                 chat log, a void); refetch GET /meals?date=
@@ -71,12 +85,27 @@
 // frames are shadowed (they keep freshness, never feed the math), and a
 // stale mac promotes the phone with zero gap. A lost leg is re-dualed at the
 // next eligible window. Legacy pause-probes remain for clients without caps.
+//
+// BAND PIN GUARD (works with old relayers too): with live.band set, a leg
+// whose status names any other band is told the pin and its hr frames are
+// dropped (counted in foreign_frames, never fed to LiveState, never stamped
+// as freshness) until it reports the pinned band or disconnects. Born of a
+// gym where the phone bound a stranger's WHOOP while his own had silently
+// stopped broadcasting.
+//
+// NO-BAND ALERT: not yielded, no frame from any leg for NO_BAND_ALERT_MS,
+// and a relayer is alive (connected now, or the phone seen within 2 h) ->
+// one onNoBand per outage. The band's broadcast can die while the WHOOP app
+// still shows it on; only a band reboot brings it back, and nothing else
+// would ever say so. The last-frame instant persists (onFrameSeen) so a
+// daemon restart neither forgets the outage nor re-alerts it.
 
 import { readFileSync, statSync, watch, type FSWatcher } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import type { LiveState, RejectReason } from './livestate.js'
 import { parseBase64Frame } from './hrparse.js'
 import { LIFT_VIDEO_MAX_BYTES, isTailnetIPv4 } from './liftvideo.js'
+import { resolveBandPin } from './config.js'
 
 /** Body cap for every route but the lift-video upload: Bun's own default,
  *  which the raised maxRequestBodySize (for clips) would otherwise lift. */
@@ -170,6 +199,19 @@ export interface LiveListenerOpts {
   /** The phone acked a notify push (shown=false: not shown; reason says why,
    *  null from builds that predate it). */
   onNotifyAck?: (id: string, shown: boolean, reason: string | null) => void
+  /** The pinned band name (config live.band), null = unpinned. Read at every
+   *  hello and every arb tick; a change is pushed to every leg. */
+  getBandPin?: () => string | null
+  /** Persist "the last hr frame from any leg arrived at <iso>" (throttled):
+   *  the no-band alert's clock must survive daemon restarts. */
+  onFrameSeen?: (atIso: string) => void
+  /** Boot seed for that clock (the persisted value), ISO or null. */
+  lastFrameAt?: string | null
+  /** Boot seed for "the phone was last seen at" (no-band liveness gate). */
+  phoneLastSeenAt?: string | null
+  /** No frame from any leg for NO_BAND_ALERT_MS while a relayer is alive:
+   *  once per outage. lastFrameIso null = no frame on record since boot. */
+  onNoBand?: (lastFrameIso: string | null, hours: number) => void
   timing?: Partial<ArbTiming>
 }
 
@@ -205,7 +247,16 @@ export interface ArbTiming {
   dualUpPeerRecentMs: number // the other leg must have seen band frames this recently before we release a holder
   yieldRepushMs: number // min gap between disarm re-pushes to a leg still streaming while yielded
   yieldReminderMs: number // nag cadence while an INDEFINITE yield stays active
+  noBandAlertMs: number // silence from every leg this long = band broadcast presumed dead
+  noBandPhoneRecentMs: number // "system alive" = a relayer connected now, or the phone seen this recently
+  frameSeenThrottleMs: number // meta-write throttle for the persisted last-frame instant
+  noBandGraceMs: number // after boot or a Mac wake, no no-band alert until the relays had this long to rescan
 }
+
+/** Four hours of silence from every leg while a relayer is alive: long enough
+ *  that a shower, a nap away from the Mac, or a short errand never trips it,
+ *  short enough to catch a dead broadcast before the next workout. */
+export const NO_BAND_ALERT_MS = 4 * 3_600_000
 
 const DEFAULT_TIMING: ArbTiming = {
   macFreshMs: 15_000,
@@ -221,6 +272,32 @@ const DEFAULT_TIMING: ArbTiming = {
   dualUpPeerRecentMs: 600_000,
   yieldRepushMs: 30_000,
   yieldReminderMs: 24 * 3_600_000,
+  noBandAlertMs: NO_BAND_ALERT_MS,
+  noBandPhoneRecentMs: 2 * 3_600_000,
+  frameSeenThrottleMs: 60_000,
+  noBandGraceMs: 10 * 60_000,
+}
+
+/** The one band-match rule under a pin: trimmed names equal, case-insensitive.
+ *  No pin = everything matches here (the relayers keep their substring pick;
+ *  the daemon only guards when pinned). */
+export function bandMatchesPin(name: string, pin: string | null): boolean {
+  if (!pin) return true
+  return name.trim().toLowerCase() === pin.trim().toLowerCase()
+}
+
+/** Normalise a pin from config: trimmed non-empty string, else null. */
+
+/** The no-band system.health text (daemon wiring; exported for tests). */
+export function noBandAlertText(lastFrameIso: string | null, hours: number): string {
+  let last = 'none on record since the daemon started'
+  if (lastFrameIso) {
+    const d = new Date(lastFrameIso)
+    const hhmm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+    const day = d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' })
+    last = `${hhmm}, ${day}`
+  }
+  return `Live HR: no WHOOP heart rate on either relay for ${hours} h (last frame ${last}). If the band is on your wrist and your phone is with you, reboot the band from the WHOOP app (Device settings): its broadcast can stop while the toggle still shows on.`
 }
 
 type RelayerMode = 'active' | 'standdown' | 'paused' | 'disarmed'
@@ -236,6 +313,14 @@ interface RelayerData {
   /// Self-reported by the phone build: its version and the date its
   /// free-team signature dies (read off embedded.mobileprovision).
   app: { version: string | null; signed_until: string | null }
+  /// Band this leg holds, per its own status (null = none or not reported).
+  /// Per socket on purpose: one global name went stale across legs and lied.
+  band: string | null
+  /// The leg holds A band (a status connected:true, or frames arriving),
+  /// named or not; cleared by status connected:false or socket close.
+  held: boolean
+  /// Its band is not the pin: frames dropped until it says otherwise.
+  foreign: boolean
 }
 
 interface RelayerWs {
@@ -253,6 +338,8 @@ export interface LiveFeedStatus {
     transport: Transport
     battery: { level: number; charging: boolean } | null
     band_seen_ago_s: number | null
+    band: string | null
+    band_foreign: boolean
     app_version: string | null
     signed_until: string | null
   }>
@@ -260,6 +347,9 @@ export interface LiveFeedStatus {
   dual: boolean
   band_connected: boolean
   band_device: string | null
+  band_pin: string | null
+  foreign_frames: number
+  no_band_alerted: boolean
   last_frame_at: string | null
   frames: number
   parse_errors: number
@@ -278,9 +368,23 @@ export class LiveListener {
   private tailnetServer: ReturnType<typeof Bun.serve> | null = null
   private tailnetAddr: string | null = null
   private relayers = new Set<RelayerWs>()
-  private bandConnected = false
-  private bandDevice: string | null = null
+  // The leg that most recently reported connected: band_device falls back to
+  // it when the writer holds nothing named.
+  private lastHolder: RelayerWs | null = null
+  private bandPin: string | null = null
+  private foreignFrames = 0
   private lastFrameAt = 0
+  // No-band alert clock: the last frame from ANY leg, ever (seeded from
+  // persistence, unlike lastFrameAt which status reports for this process).
+  private lastFrameEver = 0
+  private lastFramePersisted = 0
+  private lastFramePersistWrite = 0
+  private bootAt = Date.now()
+  private lastReclaimAt = 0
+  private lastArbTickAt = 0
+  private lastWakeAt = 0
+  private phoneSeenAt = 0
+  private noBandAlerted = false
   private frames = 0
   private parseErrors = 0
   private lastParseErrorLog = 0
@@ -338,6 +442,16 @@ export class LiveListener {
     private opts: LiveListenerOpts = {},
   ) {
     this.timing = { ...DEFAULT_TIMING, ...opts.timing }
+    // Initial pin read is silent: no relayer is connected yet, and each gets
+    // the pin on its hello reply.
+    this.bandPin = this.readPin()
+    const seed = (iso: string | null | undefined): number => {
+      const t = iso ? Date.parse(iso) : Number.NaN
+      return Number.isFinite(t) && t <= Date.now() ? t : 0
+    }
+    this.lastFrameEver = seed(opts.lastFrameAt)
+    this.lastFramePersisted = this.lastFrameEver
+    this.phoneSeenAt = seed(opts.phoneLastSeenAt)
   }
 
   start(port: number, bind: string): void {
@@ -407,6 +521,9 @@ export class LiveListener {
               caps: [],
               battery: null,
               app: { version: null, signed_until: null },
+              band: null,
+              held: false,
+              foreign: false,
             },
           })
         ) {
@@ -448,10 +565,10 @@ export class LiveListener {
             // a stale entry could mute the one log line of a NEW episode.
             self.batteryStandDown.delete(ws.data.source)
           }
-          // The departing relayer may have been the one holding the band;
-          // a survivor's next hr frame re-asserts connected within a second.
-          self.bandConnected = false
-          if (self.relayers.size === 0) self.bandDevice = null
+          // The departing relayer's band hold goes with it (band state is per
+          // socket, so the survivors' holds stand untouched).
+          if (ws.data.held) log(`band disconnected via ${ws.data.source} at ${new Date().toISOString()} (socket closed)`)
+          if (self.lastHolder === ws) self.lastHolder = null
           if (ws.data.source !== 'mac' && ws.data.source !== 'unknown') self.phoneSeen(true)
           log(`relayer disconnected (${ws.data.source}, ${self.relayers.size} left)`)
         },
@@ -626,6 +743,15 @@ export class LiveListener {
    *   mac-reacquire probe still runs. Never anything during a live session.
    */
   private arbitrate(now = Date.now()): void {
+    // Pin and last-frame bookkeeping run even while yielded: storing a pin
+    // never re-arms a disarmed leg, and the persisted clock must stay exact.
+    this.refreshPin()
+    this.flushLastFrame(now)
+    // A gap between ticks far past the cadence = the Mac slept (or the event
+    // loop stalled): the relays need a moment to rescan before silence means
+    // anything, so the no-band alert gets the same grace as a fresh boot.
+    if (this.lastArbTickAt > 0 && now - this.lastArbTickAt > 4 * this.timing.arbTickMs) this.lastWakeAt = now
+    this.lastArbTickAt = now
     // Yield short-circuits EVERYTHING: no standdown/resume, no dual-up, no
     // probes. The only arbitration while yielded is the expiry check, which
     // an INDEFINITE yield never reaches: nothing but an explicit reclaim can
@@ -649,6 +775,11 @@ export class LiveListener {
         return
       }
     }
+
+    // AFTER the yield block: an expiring yield runs reclaim() first (which
+    // restarts the silence clock), and an active one returned above, so a
+    // long Strava yield never ends in a false "reboot your band".
+    this.noBandTick(now)
 
     const macFresh = this.sourceFresh('mac', now)
     for (const ws of this.relayers) {
@@ -855,6 +986,9 @@ export class LiveListener {
     this.yieldSince = 0
     this.yieldRepush.clear()
     this.yieldBreachSource = null
+    // A yield is deliberate silence: the no-band clock restarts here, or a
+    // long Strava ride would read as a dead broadcast the moment it ends.
+    this.lastReclaimAt = now
     for (const ws of this.relayers) {
       this.push(ws, { type: 'rearm' })
       ws.data.mode = 'active'
@@ -874,7 +1008,12 @@ export class LiveListener {
   /** Boot re-apply of a persisted yield (daemon restarted mid-yield). No legs
    *  are connected yet; hello-during-yield disarms each as it returns. */
   restoreYield(untilMs: number, sinceMs?: number, now = Date.now()): void {
-    if (untilMs <= now) return
+    if (untilMs <= now) {
+      // It expired while the daemon was down: the silence before it was a
+      // yield, not an outage, so the no-band clock starts at its end.
+      this.lastReclaimAt = Math.max(this.lastReclaimAt, untilMs)
+      return
+    }
     this.yieldUntil = untilMs
     // Preserve the ORIGINAL start: the indefinite-yield daily reminder keys
     // off it, and a daemon that restarts daily would otherwise never nag.
@@ -901,6 +1040,107 @@ export class LiveListener {
       } catch (err) {
         log(`yield breach surface failed: ${err}`)
       }
+    }
+  }
+
+  // ── Band pin + no-band alert ─────────────────────────────────────
+
+  private readPin(): string | null {
+    try {
+      return resolveBandPin(this.opts.getBandPin?.() ?? null)
+    } catch (err) {
+      log(`band pin read failed: ${err}`)
+      return this.bandPin
+    }
+  }
+
+  /** The pin as it rides on hello replies: omitted when unpinned. */
+  private pinField(): { band?: string } {
+    return this.bandPin ? { band: this.bandPin } : {}
+  }
+
+  /** Re-read the pin; on a change tell every leg and re-judge every hold. */
+  private refreshPin(): void {
+    const pin = this.readPin()
+    if (pin === this.bandPin) return
+    this.bandPin = pin
+    log(pin ? `band pin set: ${pin}` : 'band pin cleared (any WHOOP band again)')
+    for (const ws of this.relayers) {
+      this.push(ws, { type: 'band', name: pin })
+      // The broadcast above already told this leg the pin: judge silently
+      // except for the one log line a newly foreign hold earns.
+      this.judgeBand(ws, false)
+    }
+  }
+
+  /** Mark a leg foreign (or not) from its reported band under the pin. A
+   *  newly foreign hold logs once and, when pushPin, is told the pin. */
+  private judgeBand(ws: RelayerWs, pushPin: boolean): void {
+    const foreign = !!(this.bandPin && ws.data.band && !bandMatchesPin(ws.data.band, this.bandPin))
+    if (foreign && !ws.data.foreign) {
+      log(`ignoring band ${ws.data.band} from ${ws.data.source} (not your band ${this.bandPin})`)
+      if (pushPin) this.push(ws, { type: 'band', name: this.bandPin })
+    } else if (!foreign && ws.data.foreign) {
+      log(`${ws.data.source} band guard lifted${ws.data.band ? ` (${ws.data.band})` : ''}`)
+    }
+    ws.data.foreign = foreign
+  }
+
+  /** Persist the exact last-frame instant, throttled. Called per frame AND per
+   *  tick, so the final frame before an outage lands within a throttle window
+   *  (the dedupe key after a restart must match the one before it). */
+  private flushLastFrame(now: number, force = false): void {
+    if (this.lastFrameEver <= this.lastFramePersisted) return
+    if (!force && now - this.lastFramePersistWrite < this.timing.frameSeenThrottleMs) return
+    this.lastFramePersistWrite = now
+    this.lastFramePersisted = this.lastFrameEver
+    try {
+      this.opts.onFrameSeen?.(new Date(this.lastFrameEver).toISOString())
+    } catch (err) {
+      log(`last-frame persist failed: ${err}`)
+    }
+  }
+
+  /** A frame reached the daemon (any leg, pin-checked): re-arm the alert. */
+  private noBandFrame(now: number): void {
+    if (this.noBandAlerted) {
+      const h = this.lastFrameEver ? (now - this.lastFrameEver) / 3_600_000 : 0
+      log(`live HR back after ${h.toFixed(1)} h`)
+      this.noBandAlerted = false
+    }
+    this.lastFrameEver = now
+    this.flushLastFrame(now)
+  }
+
+  private noBandTick(now: number): void {
+    if (this.noBandAlerted || this.yielded(now)) return
+    // Boot / wake grace: a Mac that slept 8 h must not alert before its
+    // relays have had a chance to rescan and send a frame.
+    if (now - Math.max(this.bootAt, this.lastWakeAt) < this.timing.noBandGraceMs) return
+    // Silence counts from the last frame, but never from before boot (no
+    // record) or before the last reclaim (a yield is not an outage).
+    // Silence only counts while the daemon is up and awake: a Mac that was off
+    // or asleep for hours knows nothing about the band then, and its relays
+    // may take a while to reconnect (the alert text still names the real
+    // hours since the last frame).
+    const anchor = Math.max(this.lastFrameEver, this.bootAt, this.lastWakeAt, this.lastReclaimAt)
+    if (now - anchor < this.timing.noBandAlertMs) return
+    // Alive gate: with every relayer down there is no "band" question to ask
+    // (the Mac relay dead, the phone off), and the phone signing watchdog
+    // owns a long-silent phone.
+    const alive =
+      this.relayers.size > 0 ||
+      (this.phoneSeenAt > 0 && now - this.phoneSeenAt <= this.timing.noBandPhoneRecentMs)
+    if (!alive) return
+    this.noBandAlerted = true
+    this.flushLastFrame(now, true)
+    const lastIso = this.lastFrameEver ? new Date(this.lastFrameEver).toISOString() : null
+    const hours = Math.floor((now - (this.lastFrameEver || this.bootAt)) / 3_600_000)
+    log(`no band: no hr frame from any leg for ${hours} h (last frame ${lastIso ?? 'none since boot'})`)
+    try {
+      this.opts.onNoBand?.(lastIso, hours)
+    } catch (err) {
+      log(`no-band alert failed: ${err}`)
     }
   }
 
@@ -950,6 +1190,13 @@ export class LiveListener {
       case 'hello': {
         ws.data.source = String(msg.source ?? 'unknown')
         ws.data.device = msg.device ? String(msg.device) : null
+        // The hello names the band a relayer already holds (after a daemon
+        // restart nothing else will: relayers resend status only on a band
+        // change). Placeholders ('iphone', old Mac 'unknown') are not bands.
+        {
+          const d = typeof msg.device === 'string' ? msg.device.trim() : ''
+          if (d && !['iphone', 'unknown', 'unnamed'].includes(d.toLowerCase())) ws.data.band = d.slice(0, 64)
+        }
         ws.data.transport = parseTransport(msg.transport)
         ws.data.caps = Array.isArray(msg.caps)
           ? msg.caps.filter((c): c is string => typeof c === 'string').slice(0, 16)
@@ -983,20 +1230,25 @@ export class LiveListener {
         // also half of the rearm self-heal: when NOT yielded, the ok/standdown
         // replies below double as ensure-armed for a leg that missed the
         // one-shot rearm (relayers clear their disarmed state on either).
+        // Fresh pin read: a config edit lands on the very next hello, not
+        // only at the next arb tick.
+        this.refreshPin()
+        // The reply below carries the pin, so no separate push here.
+        this.judgeBand(ws, false)
         if (this.yielded()) {
           if (ws.data.caps.includes('disarm')) ws.data.mode = 'disarmed'
-          ws.send(JSON.stringify({ type: 'disarm', until: this.yieldUntil }))
+          ws.send(JSON.stringify({ type: 'disarm', until: this.yieldUntil, ...this.pinField() }))
           log(`${ws.data.source} disarmed at hello (yield active)`)
           break
         }
         if (ws.data.source !== 'mac' && ws.data.source !== 'unknown' && this.sourceFresh('mac')) {
           ws.data.mode = 'standdown'
-          ws.send(JSON.stringify({ type: 'standdown' }))
+          ws.send(JSON.stringify({ type: 'standdown', ...this.pinField() }))
           log(`${ws.data.source} standing down at hello (mac feed live)`)
           break
         }
         ws.data.mode = 'active'
-        ws.send(JSON.stringify({ type: 'ok' }))
+        ws.send(JSON.stringify({ type: 'ok', ...this.pinField() }))
         break
       }
       case 'hr': {
@@ -1013,11 +1265,25 @@ export class LiveListener {
           this.countParseError(`future-ts frame from ${ws.data.source}`)
           return
         }
+        // Pin guard: a stranger's band never stamps freshness (it would win
+        // arbitration), never feeds LiveState, never re-arms the no-band
+        // alert. Counted so status shows the guard working.
+        if (ws.data.foreign) {
+          this.foreignFrames++
+          // The leg itself is alive (the no-band gate's question), even if
+          // what it streams is not his band.
+          if (ws.data.source !== 'mac' && ws.data.source !== 'unknown') this.phoneSeen()
+          // Yield still outranks the guard: a leg streaming anything mid-yield
+          // missed its disarm and gets it re-pushed (and the breach surfaced).
+          if (this.yielded()) this.yieldFrameSeen(ws, Date.now())
+          return
+        }
         this.frames++
         this.lastFrameAt = Date.now()
         this.frameArrival.set(ws.data.source, this.lastFrameAt)
         this.bandSeen.set(ws.data.source, this.lastFrameAt)
-        this.bandConnected = true
+        ws.data.held = true
+        this.noBandFrame(this.lastFrameAt)
         // Streaming while yielded = this leg missed its disarm (socket was
         // down at push time). Heal it and STOP: the frame must not reach
         // LiveState (addSample emits live.session/zone/rest, and the yield
@@ -1044,8 +1310,19 @@ export class LiveListener {
         break
       }
       case 'status': {
-        this.bandConnected = Boolean(msg.connected)
-        this.bandDevice = msg.device ? String(msg.device) : this.bandDevice
+        const connected = Boolean(msg.connected)
+        ws.data.held = connected
+        if (connected) {
+          // A connected:true without a name keeps what this leg said before.
+          if (msg.device) ws.data.band = String(msg.device).slice(0, 64)
+          this.lastHolder = ws
+          this.judgeBand(ws, true)
+        } else {
+          ws.data.band = null
+          if (ws.data.foreign) log(`${ws.data.source} band guard lifted (disconnected)`)
+          ws.data.foreign = false
+          if (this.lastHolder === ws) this.lastHolder = null
+        }
         if (msg.transport != null) ws.data.transport = parseTransport(msg.transport)
         // A relayer's own "I dropped the band" clears its freshness NOW
         // instead of letting it coast on macFreshMs. This is what makes
@@ -1063,7 +1340,7 @@ export class LiveListener {
           if (wasFresh) this.lastDualAttemptAt = Date.now()
         }
         log(
-          `band ${this.bandConnected ? 'connected' : 'disconnected'}${this.bandDevice ? ` (${this.bandDevice})` : ''}`,
+          `band ${connected ? 'connected' : 'disconnected'} via ${ws.data.source}${connected && ws.data.band ? ` (${ws.data.band})` : ''} at ${new Date().toISOString()}`,
         )
         break
       }
@@ -1225,6 +1502,7 @@ export class LiveListener {
 
   private phoneSeen(force = false): void {
     const now = Date.now()
+    this.phoneSeenAt = now
     if (!force && now - this.lastPhoneSeenWrite < this.timing.phoneSeenThrottleMs) return
     this.lastPhoneSeenWrite = now
     try {
@@ -1346,13 +1624,18 @@ export class LiveListener {
         band_seen_ago_s: this.bandSeen.has(r.data.source)
           ? Math.round((now - (this.bandSeen.get(r.data.source) as number)) / 1000)
           : null,
+        band: r.data.held ? r.data.band : null,
+        band_foreign: r.data.foreign,
         app_version: r.data.app.version,
         signed_until: r.data.app.signed_until,
       })),
       active_source: active,
       dual: this.isDual(now),
-      band_connected: this.bandConnected,
-      band_device: this.bandDevice,
+      band_connected: [...this.relayers].some((r) => r.data.held && !r.data.foreign),
+      band_device: this.bandDevice(active),
+      band_pin: this.bandPin,
+      foreign_frames: this.foreignFrames,
+      no_band_alerted: this.noBandAlerted,
       last_frame_at: this.lastFrameAt ? new Date(this.lastFrameAt).toISOString() : null,
       frames: this.frames,
       parse_errors: this.parseErrors,
@@ -1368,6 +1651,23 @@ export class LiveListener {
         breach_source: this.yieldBreachSource,
       },
     }
+  }
+
+  /** The band the WRITER holds; else the leg that last reported connected;
+   *  else any named holder; null when no leg holds a band. Computed from
+   *  live per-socket holds, so it can never outlive the hold it names. A
+   *  foreign hold is only named when nothing else is (status still shows it
+   *  per relayer with band_foreign). */
+  private bandDevice(active: string | null): string | null {
+    const holders = [...this.relayers].filter((r) => r.data.held && r.data.band)
+    if (holders.length === 0) return null
+    const own = holders.filter((r) => !r.data.foreign)
+    const pool = own.length ? own : holders
+    const pick =
+      pool.find((r) => r.data.source === active) ??
+      (this.lastHolder && pool.includes(this.lastHolder) ? this.lastHolder : null) ??
+      pool[0]
+    return pick.data.band
   }
 
   stop(): void {

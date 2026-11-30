@@ -193,7 +193,12 @@ fallback names anything no session gets to.
 ### Live heart rate (optional)
 
 Enable **Broadcast Heart Rate** in the WHOOP app, then build and install the
-BLE relayer (macOS, near your body):
+BLE relayer (macOS, near your body). Pin your band so a relayer never binds
+someone else's WHOOP nearby (a gym is full of them): set `live.band` to its
+exact name as the WHOOP app shows it, e.g. `"WHOOP 4A0XXXXXXX"`; the daemon
+hands it to every relayer. If no heart rate reaches either relayer for 4 h,
+the daemon raises one alert: the band's broadcast can stop while the toggle
+still shows on, and rebooting the band from the WHOOP app brings it back.
 
 ```bash
 scripts/build-relayer.sh

@@ -323,7 +323,7 @@ struct LiveView: View {
             heroMessage(
                 icon: "magnifyingglass",
                 title: "Scanning",
-                sub: "Looking for \(Settings.shared.deviceFilter). Broadcast Heart Rate must be on in the WHOOP app."
+                sub: "Looking for \(Settings.shared.bandTarget). Broadcast Heart Rate must be on in the WHOOP app."
             )
         case .waitingBluetooth:
             heroMessage(

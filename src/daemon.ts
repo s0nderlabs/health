@@ -22,7 +22,7 @@ import {
   type KickDecision,
   type ResignPreflight,
 } from './resign/hooks.js'
-import { ensureRuntimeDir, loadConfig, saveConfig, configFileWritable, inQuietHours, resolvePlanPath, PID_PATH, SOCKET_PATH, RUNTIME_DIR, ROUTES_DIR, MEALS_DIR } from './config.js'
+import { ensureRuntimeDir, loadConfig, saveConfig, configFileWritable, inQuietHours, resolvePlanPath, resolveBandPin, readBandPin, BAND_PIN_MAX, PID_PATH, SOCKET_PATH, RUNTIME_DIR, ROUTES_DIR, MEALS_DIR } from './config.js'
 import { FoodService } from './food.js'
 import { KJ_PER_KCAL } from './energy.js'
 import { MAX_MUTE_RULES, MoneyService, muteRuleFrom, muteTarget, sameMuteTarget } from './money.js'
@@ -37,7 +37,7 @@ import { backfill, pollOnce, type Fact } from './poller.js'
 import { startWebhookReceiver } from './webhook.js'
 import { isWakeSignal, wakeReleaseActive } from './wake.js'
 import { LiveState, intentRearmPlan } from './livestate.js'
-import { LiveListener, parseYieldMinutes } from './live.js'
+import { LiveListener, noBandAlertText, parseYieldMinutes } from './live.js'
 import { StravaWatch } from './strava-watch.js'
 import { api as stravaApi, stravaConfigured, StravaAuthError, type PlanRide } from './strava.js'
 
@@ -317,7 +317,36 @@ const signingPush = new SigningPushDelivery({
     ),
 })
 
+// The no-band alert's dedupe key when no frame is on record: one alert per
+// daemon lifetime for a band never heard since boot.
+const DAEMON_BOOT_ISO = new Date().toISOString()
+
+let lastGoodBandPin: string | null = null
 const liveListener = new LiveListener(liveState, () => config().live.token, {
+  // Band pin (config live.band): read at every hello and arb tick; the short
+  // TTL keeps a config_set near-instant while sparing a file read per tick.
+  // A malformed config.json makes loadConfig() fall back to defaults (band
+  // null): that must never unpin the relays (the gym failure the pin stops),
+  // so a file that does not parse keeps the last good pin.
+  getBandPin: cached(() => {
+    // ONE read: parseability and the value come from the same bytes, so a
+    // file rewritten between two reads can never unpin the relays.
+    const r = readBandPin()
+    if (r.ok) lastGoodBandPin = r.pin
+    return lastGoodBandPin
+  }, 4_000),
+  // The no-band clock survives restarts: last frame from any leg, persisted
+  // throttled (live.ts flushes the exact final frame within a minute).
+  onFrameSeen: (atIso) => store.setMeta('live_last_frame_at', atIso),
+  lastFrameAt: store.getMeta('live_last_frame_at') || null,
+  phoneLastSeenAt: store.getMeta('phone_relayer_last_seen') || null,
+  // The band can stop broadcasting while the WHOOP app still shows the
+  // toggle on (Nov 30: 36 h, nothing alerted). Once per outage; bypassCooldown
+  // so an unrelated system.health earlier in the day cannot swallow it.
+  onNoBand: (lastFrameIso, hours) =>
+    engine.systemProblem(noBandAlertText(lastFrameIso, hours), `live-no-band:${lastFrameIso ?? DAEMON_BOOT_ISO}`, {
+      bypassCooldown: true,
+    }),
   foodHttp: (req, url) => food.handleHttp(req, url),
   onNotifyAck: (id, shown, reason) => signingPush.onAck(id, shown, reason),
   moneyHttp: (req, url) => money.handleHttp(req, url),
@@ -859,6 +888,14 @@ async function rpc(method: string, params: Record<string, unknown>): Promise<unk
             : patch.quiet_hours === null
               ? null
               : { ...current.quiet_hours, ...patch.quiet_hours },
+      }
+      // live.band: a name or null; "" clears. Validated here (loadConfig would
+      // silently null a bad value, and a typo'd pin must be refused loudly).
+      if (patch.live && 'band' in (patch.live as Record<string, unknown>)) {
+        const raw = (patch.live as Record<string, unknown>).band
+        if (raw != null && typeof raw !== 'string') throw new Error('live.band must be the band name string (e.g. "WHOOP 4A0...") or null')
+        if (typeof raw === 'string' && raw.trim().length > BAND_PIN_MAX) throw new Error(`live.band must be at most ${BAND_PIN_MAX} characters`)
+        merged.live.band = resolveBandPin(raw)
       }
       const f = merged.food
       if (!(f.protein_target_g >= 0 && f.protein_target_g <= 400)) throw new Error('food.protein_target_g must be 0-400')

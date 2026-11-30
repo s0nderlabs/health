@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.26.0 - 2026-12-01 (app 0.24.0, mac relay rebuilt)
+
+### Added
+
+- **No-band alert.** When no heart rate reaches either relay for 4 h while
+  the system is up (not during a yield, and never counting time the daemon
+  itself was down or asleep), the daemon raises one `system.health` alert
+  per outage: the band's broadcast can stop while the WHOOP app still shows
+  the toggle on, and rebooting the band brings it back. Logs "live HR back
+  after N h" when frames return. The last-frame instant survives restarts.
+- **Band pin.** A new `live.band` setting (the band's exact advertised name)
+  is handed to both relays in every hello reply and in a `band` push when it
+  changes. Pinned relays bind only that band (trimmed, case-insensitive
+  equality) and drop a held or pending band that does not match. The daemon
+  guards too, even for older relays: frames from a leg holding a different
+  band are dropped and counted (`foreign_frames`), never fed to live
+  coaching. A config file that does not parse keeps the last good pin.
+
+### Fixed
+
+- **"band connected" means heart rate is flowing.** Both relays report a
+  band only once the Heart Rate notify is subscribed, report a disconnect
+  without a name, and never re-announce a band they no longer hold. Band log
+  lines now name the leg and the time, and the status `band_device` follows
+  what each leg actually holds (also learned from the hello after a daemon
+  restart) instead of a sticky last name.
+- **The phone heals itself in the background.** A hello reply runs the same
+  stale-connect check as opening the app, and pin and stale-connect rescans
+  start at once instead of on a timer a suspended app may never run. A
+  connect that completes for an attempt already dropped is cut off instead
+  of left holding a stranger's band. The phone also matches the band's
+  advertised name, as the Mac relay does.
+
 ## 0.25.0 - 2026-11-30 (app 0.23.0)
 
 ### Fixed

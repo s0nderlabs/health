@@ -2,7 +2,7 @@ import { describe, expect, test, afterEach } from 'bun:test'
 import { mkdtempSync, writeFileSync, renameSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { LiveListener, parseSignedUntil, type LiveListenerOpts } from '../src/live.js'
+import { LiveListener, bandMatchesPin, noBandAlertText, parseSignedUntil, type LiveListenerOpts } from '../src/live.js'
 import { LiveState } from '../src/livestate.js'
 
 const TOKEN = 'test-token-1234'
@@ -248,12 +248,14 @@ async function relayer(
   port: number,
   source: string,
   transport?: string,
-  opts?: { caps?: string[]; battery?: { level: number; charging: boolean } },
+  opts?: { caps?: string[]; battery?: { level: number; charging: boolean }; device?: string },
 ): Promise<{ ws: WebSocket; msgs: string[]; helloReply: string }> {
   const ws = await connect(port)
   const msgs: string[] = []
   ws.onmessage = (e) => msgs.push(String(e.data))
-  const hello: Record<string, unknown> = { type: 'hello', source, device: `${source}-test` }
+  // A hello names the band a relayer holds; the default is a placeholder
+  // (the phone's 'iphone'), so plain relayers never trip the pin guard.
+  const hello: Record<string, unknown> = { type: 'hello', source, device: opts?.device ?? 'iphone' }
   if (transport) hello.transport = transport
   if (opts?.caps) hello.caps = opts.caps
   ws.send(JSON.stringify(hello))
@@ -1363,6 +1365,327 @@ describe('ack batch echo', () => {
     await waitFor(() => parsed(phone.msgs).filter((m) => m.type === 'steps_ack').length === 3 && has(phone.msgs, 'body_mass_ack'))
     const acks = parsed(phone.msgs).filter((m) => m.type.endsWith('_ack')) as Array<{ type: string; batch?: number }>
     expect(acks.map((a) => `${a.type}:${a.batch ?? '-'}`)).toEqual(['steps_ack:7', 'body_mass_ack:8', 'steps_ack:-', 'steps_ack:-'])
+    phone.ws.close()
+  })
+})
+
+// ── Band pin guard + no-band alert ─────────────────────────────────
+// Synthetic band names only; never a real device id.
+
+const MINE = 'WHOOP 0TEST0001'
+const STRANGER = 'WHOOP 0TEST0002'
+
+/** Capture daemon log lines (the listener writes to stderr). */
+function captureLog(): { lines: string[]; restore: () => void } {
+  const lines: string[] = []
+  const orig = process.stderr.write.bind(process.stderr)
+  process.stderr.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
+    lines.push(String(chunk))
+    return (orig as (...a: unknown[]) => boolean)(chunk, ...rest)
+  }) as typeof process.stderr.write
+  return { lines, restore: () => (process.stderr.write = orig) }
+}
+
+describe('band pin', () => {
+  test('bandMatchesPin: trimmed, case-insensitive equality; no pin matches anything', () => {
+    expect(bandMatchesPin(' whoop 0test0001 ', MINE)).toBe(true)
+    expect(bandMatchesPin(MINE, `  ${MINE.toLowerCase()}`)).toBe(true)
+    expect(bandMatchesPin(STRANGER, MINE)).toBe(false)
+    expect(bandMatchesPin(`${MINE}X`, MINE)).toBe(false) // never a substring
+    expect(bandMatchesPin(STRANGER, null)).toBe(true)
+  })
+
+  test('hello replies carry the pin (ok, standdown, disarm); omitted when unpinned', async () => {
+    let pin: string | null = MINE
+    const { listener, port } = makeArbListener({ getBandPin: () => pin })
+    cleanup.push(() => listener.stop())
+    const phone = await relayer(port, 'phone')
+    expect(JSON.parse(phone.helloReply)).toEqual({ type: 'ok', band: MINE })
+    const mac = await relayer(port, 'mac')
+    mac.ws.send(hrFrame(Date.now() - 1000, 72))
+    await Bun.sleep(50)
+    const phone2 = await relayer(port, 'phone2')
+    expect(JSON.parse(phone2.helloReply)).toEqual({ type: 'standdown', band: MINE })
+    listener.yieldBand(60_000)
+    const phone3 = await relayer(port, 'phone3')
+    const d = JSON.parse(phone3.helloReply)
+    expect(d.type).toBe('disarm')
+    expect(d.band).toBe(MINE)
+    listener.reclaim('manual')
+    pin = null
+    await Bun.sleep(100) // a tick sees the cleared pin
+    const phone4 = await relayer(port, 'phone4')
+    const r4 = JSON.parse(phone4.helloReply)
+    expect(['ok', 'standdown']).toContain(r4.type) // the mac's frame may still be fresh
+    expect('band' in r4).toBe(false)
+    for (const r of [phone, mac, phone2, phone3, phone4]) r.ws.close()
+  })
+
+  test('a pin change is pushed to every connected relayer, then a clear pushes null', async () => {
+    let pin: string | null = null
+    const { listener, port } = makeArbListener({ getBandPin: () => pin })
+    cleanup.push(() => listener.stop())
+    const mac = await relayer(port, 'mac')
+    const phone = await relayer(port, 'phone')
+    pin = `  ${MINE}  `
+    await waitFor(() => has(mac.msgs, 'band') && has(phone.msgs, 'band'))
+    const bandMsgs = (msgs: string[]) => parsed(msgs).filter((m) => m.type === 'band') as Array<{ name: string | null }>
+    expect(bandMsgs(mac.msgs)).toEqual([{ type: 'band', name: MINE } as never])
+    expect(bandMsgs(phone.msgs).length).toBe(1) // once per change, not per tick
+    expect(listener.status().band_pin).toBe(MINE)
+    await Bun.sleep(150)
+    expect(bandMsgs(phone.msgs).length).toBe(1)
+    pin = null
+    await waitFor(() => bandMsgs(phone.msgs).length === 2)
+    expect(bandMsgs(phone.msgs)[1].name).toBeNull()
+    mac.ws.close()
+    phone.ws.close()
+  })
+
+  test("a stranger's band: pin pushed once, frames dropped and counted, guard lifts on his band", async () => {
+    const log = captureLog()
+    cleanup.push(log.restore)
+    const { listener, state, port } = makeArbListener({ getBandPin: () => MINE })
+    cleanup.push(() => listener.stop())
+    const phone = await relayer(port, 'phone', 'cellular')
+    phone.ws.send(JSON.stringify({ type: 'status', connected: true, device: STRANGER }))
+    await waitFor(() => has(phone.msgs, 'band'))
+    expect(parsed(phone.msgs).find((m) => m.type === 'band')).toEqual({ type: 'band', name: MINE } as never)
+    const t0 = Date.now() - 30_000
+    for (let i = 0; i < 4; i++) phone.ws.send(hrFrame(t0 + i * 1000, 80 + i))
+    await waitFor(() => listener.status().foreign_frames === 4)
+    let st = listener.status()
+    expect(st.frames).toBe(0)
+    expect(st.active_source).toBeNull() // a stranger never wins arbitration
+    expect(st.band_connected).toBe(false)
+    expect(st.relayers[0].band_foreign).toBe(true)
+    expect(state.snapshot(t0 + 5000).samples_buffered).toBe(0)
+    expect(log.lines.filter((l) => l.includes(`ignoring band ${STRANGER} from phone (not your band ${MINE})`)).length).toBe(1)
+    // A repeated status for the same stranger neither re-logs nor re-pushes.
+    phone.ws.send(JSON.stringify({ type: 'status', connected: true, device: STRANGER }))
+    await Bun.sleep(80)
+    expect(parsed(phone.msgs).filter((m) => m.type === 'band').length).toBe(1)
+    expect(log.lines.filter((l) => l.includes('ignoring band')).length).toBe(1)
+    // His band (case and whitespace differ): the guard lifts, frames flow.
+    phone.ws.send(JSON.stringify({ type: 'status', connected: true, device: ' whoop 0test0001' }))
+    phone.ws.send(hrFrame(t0 + 10_000, 90))
+    await waitFor(() => listener.status().frames === 1)
+    st = listener.status()
+    expect(st.relayers[0].band_foreign).toBe(false)
+    expect(st.band_connected).toBe(true)
+    expect(state.snapshot(t0 + 11_000).samples_buffered).toBe(1)
+    phone.ws.close()
+  })
+
+  test('old relayer: a foreign hold is cleared by connected:false, and frames flow again', async () => {
+    const { listener, port } = makeArbListener({ getBandPin: () => MINE })
+    cleanup.push(() => listener.stop())
+    const mac = await relayer(port, 'mac')
+    mac.ws.send(JSON.stringify({ type: 'status', connected: true, device: STRANGER }))
+    mac.ws.send(hrFrame(Date.now() - 2000, 70))
+    await waitFor(() => listener.status().foreign_frames === 1)
+    mac.ws.send(JSON.stringify({ type: 'status', connected: false }))
+    mac.ws.send(hrFrame(Date.now() - 1000, 71)) // unnamed frames: no evidence of a stranger
+    await waitFor(() => listener.status().frames === 1)
+    expect(listener.status().relayers[0].band_foreign).toBe(false)
+    mac.ws.close()
+  })
+
+  test('a pin set while a leg holds a stranger flags it at the next tick', async () => {
+    let pin: string | null = null
+    const { listener, port } = makeArbListener({ getBandPin: () => pin })
+    cleanup.push(() => listener.stop())
+    const phone = await relayer(port, 'phone')
+    phone.ws.send(JSON.stringify({ type: 'status', connected: true, device: STRANGER }))
+    await Bun.sleep(60)
+    expect(listener.status().relayers[0].band_foreign).toBe(false) // unpinned: any WHOOP is fine
+    pin = MINE
+    await waitFor(() => listener.status().relayers[0].band_foreign)
+    phone.ws.send(hrFrame(Date.now() - 1000, 70))
+    await waitFor(() => listener.status().foreign_frames === 1)
+    expect(listener.status().frames).toBe(0)
+    phone.ws.close()
+  })
+})
+
+describe('band_device + band log lines', () => {
+  test('band_device follows the writer, never outlives the hold; logs carry leg + ISO time', async () => {
+    const log = captureLog()
+    cleanup.push(log.restore)
+    const { listener, port } = makeArbListener()
+    cleanup.push(() => listener.stop())
+    const phone = await relayer(port, 'phone', 'cellular')
+    phone.ws.send(JSON.stringify({ type: 'status', connected: true, device: MINE }))
+    await waitFor(() => listener.status().band_device === MINE)
+    expect(
+      log.lines.some((l) => new RegExp(`band connected via phone \\(${MINE}\\) at \\d{4}-\\d{2}-\\d{2}T[\\d:.]+Z`).test(l)),
+    ).toBe(true)
+    // The mac takes the pen with a different (synthetic) name.
+    const mac = await relayer(port, 'mac')
+    mac.ws.send(JSON.stringify({ type: 'status', connected: true, device: STRANGER }))
+    mac.ws.send(hrFrame(Date.now() - 500, 70))
+    await waitFor(() => listener.status().active_source === 'mac')
+    expect(listener.status().band_device).toBe(STRANGER)
+    // The mac drops: its name must not linger.
+    mac.ws.send(JSON.stringify({ type: 'status', connected: false }))
+    await waitFor(() => listener.status().band_device === MINE)
+    expect(log.lines.some((l) => /band disconnected via mac at \d{4}-\d{2}-\d{2}T[\d:.]+Z/.test(l))).toBe(true)
+    // The phone's socket dies: nobody holds a band, so no name at all.
+    phone.ws.close()
+    await waitFor(() => listener.status().band_device === null)
+    expect(listener.status().band_connected).toBe(false)
+    mac.ws.close()
+  })
+})
+
+describe('band guard at hello (after a daemon restart, relayers resend no status)', () => {
+  test('a hello naming a stranger is guarded; one naming his band sets band_device', async () => {
+    const MINE2 = 'WHOOP 0TEST0001'
+    const { listener, port } = makeArbListener({ getBandPin: () => MINE2 })
+    cleanup.push(() => listener.stop())
+    const stranger = await relayer(port, 'phone', 'cellular', { device: 'WHOOP 0OTHER999' })
+    const t0 = Date.now() - 30_000
+    for (let i = 0; i < 3; i++) stranger.ws.send(hrFrame(t0 + i * 1000, 90))
+    await waitFor(() => listener.status().foreign_frames === 3)
+    expect(listener.status().frames).toBe(0)
+    stranger.ws.close()
+    const mac = await relayer(port, 'mac', undefined, { device: MINE2 })
+    mac.ws.send(hrFrame(Date.now() - 100, 70))
+    await waitFor(() => listener.status().frames === 1)
+    expect(listener.status().band_device).toBe(MINE2)
+    mac.ws.close()
+  })
+})
+
+describe('no-band alert', () => {
+  const NB = { ...FAST, noBandAlertMs: 300, noBandPhoneRecentMs: 60_000, frameSeenThrottleMs: 50, noBandGraceMs: 0 }
+
+  test('text names the hours, the last frame, and the reboot fix', () => {
+    const iso = new Date(2026, 10, 30, 16, 55).toISOString()
+    const t = noBandAlertText(iso, 36)
+    expect(t).toContain('Live HR: no WHOOP heart rate on either relay for 36 h (last frame 16:55, ')
+    expect(t).toContain('reboot the band from the WHOOP app (Device settings)')
+    expect(noBandAlertText(null, 4)).toContain('for 4 h')
+  })
+
+  test('fires ONCE per outage while a relayer is connected, re-arms when frames return', async () => {
+    const alerts: Array<{ last: string | null; hours: number }> = []
+    const seen: string[] = []
+    const log = captureLog()
+    cleanup.push(log.restore)
+    const { listener, port } = makeArbListener({
+      timing: NB,
+      onNoBand: (last, hours) => alerts.push({ last, hours }),
+      onFrameSeen: (iso) => seen.push(iso),
+    })
+    cleanup.push(() => listener.stop())
+    const mac = await relayer(port, 'mac')
+    await waitFor(() => alerts.length === 1, 2000)
+    expect(alerts[0].last).toBeNull() // nothing on record since boot
+    expect(alerts[0].hours).toBe(0)
+    expect(listener.status().no_band_alerted).toBe(true)
+    await Bun.sleep(400)
+    expect(alerts.length).toBe(1) // once per outage, not per tick
+    mac.ws.send(hrFrame(Date.now() - 100, 70))
+    await waitFor(() => !listener.status().no_band_alerted)
+    expect(log.lines.some((l) => /live HR back after [\d.]+ h/.test(l))).toBe(true)
+    await waitFor(() => seen.length >= 1) // the frame instant persisted
+    // A second outage alerts again, naming the persisted last frame.
+    await waitFor(() => alerts.length === 2, 2000)
+    expect(alerts[1].last).toBe(seen[seen.length - 1])
+    mac.ws.close()
+  })
+
+  test('silent while yielded, and the clock restarts at reclaim', async () => {
+    const alerts: string[] = []
+    const { listener, port } = makeArbListener({
+      timing: NB,
+      onNoBand: (last) => alerts.push(String(last)),
+    })
+    cleanup.push(() => listener.stop())
+    listener.yieldBand(60_000)
+    const mac = await relayer(port, 'mac')
+    await Bun.sleep(500)
+    expect(alerts).toEqual([])
+    listener.reclaim('manual')
+    await Bun.sleep(150) // under noBandAlertMs since the reclaim
+    expect(alerts).toEqual([])
+    await waitFor(() => alerts.length === 1, 2000)
+    mac.ws.close()
+  })
+
+  test('a timed yield longer than the threshold does not alert when it expires', async () => {
+    const alerts: string[] = []
+    const { listener, port } = makeArbListener({
+      timing: NB,
+      onNoBand: (last) => alerts.push(String(last)),
+    })
+    cleanup.push(() => listener.stop())
+    const mac = await relayer(port, 'mac')
+    listener.yieldBand(600) // 600 ms, well past noBandAlertMs (300)
+    await Bun.sleep(900) // the yield expires on a tick
+    expect(alerts).toEqual([]) // the clock restarted at the expiry reclaim
+    await waitFor(() => alerts.length === 1, 2000) // a real outage after it still alerts
+    mac.ws.close()
+  })
+
+  test('boot grace: no alert before the relays had time to rescan', async () => {
+    const alerts: string[] = []
+    const { listener, port } = makeArbListener({
+      timing: { ...NB, noBandGraceMs: 800 },
+      onNoBand: (last) => alerts.push(String(last)),
+    })
+    cleanup.push(() => listener.stop())
+    const mac = await relayer(port, 'mac')
+    await Bun.sleep(500) // past noBandAlertMs, inside the grace
+    expect(alerts).toEqual([])
+    await waitFor(() => alerts.length === 1, 2000)
+    mac.ws.close()
+  })
+
+  test('no relayer connected and phone not seen recently: no alert', async () => {
+    const alerts: string[] = []
+    const old = new Date(Date.now() - 10 * 3_600_000).toISOString()
+    const { listener } = makeArbListener({
+      timing: NB,
+      phoneLastSeenAt: old,
+      onNoBand: (last) => alerts.push(String(last)),
+    })
+    cleanup.push(() => listener.stop())
+    await Bun.sleep(500)
+    expect(alerts).toEqual([])
+  })
+
+  test('phone seen recently counts as alive; after a restart silence counts from boot, the text names the persisted last frame', async () => {
+    const alerts: Array<{ last: string | null; hours: number }> = []
+    const lastFrame = new Date(Date.now() - 5 * 3_600_000).toISOString()
+    const { listener } = makeArbListener({
+      timing: NB, // noBandAlertMs 300: well under the 5 h the daemon was "down"
+      lastFrameAt: lastFrame,
+      phoneLastSeenAt: new Date(Date.now() - 30_000).toISOString(),
+      onNoBand: (last, hours) => alerts.push({ last, hours }),
+    })
+    cleanup.push(() => listener.stop())
+    await Bun.sleep(150) // the downtime itself is never counted as silence
+    expect(alerts).toEqual([])
+    await waitFor(() => alerts.length === 1) // NB.noBandAlertMs after boot
+    expect(alerts[0]).toEqual({ last: lastFrame, hours: 5 })
+  })
+
+  test('a stranger streaming does not end the outage', async () => {
+    const alerts: string[] = []
+    const { listener, port } = makeArbListener({
+      timing: NB,
+      getBandPin: () => MINE,
+      onNoBand: (last) => alerts.push(String(last)),
+    })
+    cleanup.push(() => listener.stop())
+    const phone = await relayer(port, 'phone')
+    phone.ws.send(JSON.stringify({ type: 'status', connected: true, device: STRANGER }))
+    const stream = setInterval(() => phone.ws.send(hrFrame(Date.now() - 100, 75)), 30)
+    cleanup.push(() => clearInterval(stream))
+    await waitFor(() => alerts.length === 1, 2000)
+    expect(listener.status().foreign_frames).toBeGreaterThan(0)
     phone.ws.close()
   })
 })

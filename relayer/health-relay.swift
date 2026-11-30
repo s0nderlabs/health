@@ -10,6 +10,12 @@
 // Build: scripts/build-relayer.sh   Run: bin/health-relay
 // Config: reads live.port/live.token from ~/.config/health/config.json
 // (HEALTH_RELAY_URL / HEALTH_RELAY_TOKEN override for testing).
+//
+// Band pin: the daemon sends config.live.band on its hello reply and as a
+// {type:'band', name} push. With a pin, only a band whose advertised name
+// equals it (trimmed, case-insensitive) is bound; without one, any name
+// containing HEALTH_RELAY_DEVICE (default "WHOOP"). A gym full of WHOOP
+// wearers is why the substring alone is not enough.
 
 import CoreBluetooth
 import Foundation
@@ -57,8 +63,15 @@ final class SocketLeg: NSObject, URLSessionWebSocketDelegate {
     private var buffer: [String] = [] // frames queued while down (~10 min cap)
     private let bufferCap = 600
     private var deviceName: String?
+    // The first ok/standdown/disarm after open is the hello reply, and it is
+    // authoritative for the pin (no band key = no pin), so a pin cleared while
+    // this socket was down still clears on reconnect.
+    private var awaitingHelloReply = false
     /// Daemon arbitration commands (today just 'release' for dual-up races).
     var onCommand: ((String) -> Void)?
+    /// Band pin updates (nil = cleared). Fired before onCommand so an 'ok'
+    /// that re-arms scanning already scans under the new rule.
+    var onPin: ((String?) -> Void)?
 
     init(config: Config) {
         self.config = config
@@ -84,11 +97,13 @@ final class SocketLeg: NSObject, URLSessionWebSocketDelegate {
         guard webSocketTask === task else { return } // stale attempt
         connected = true
         backoff = 1
+        awaitingHelloReply = true
         log("socket up (\(config.url.absoluteString))")
-        sendJSON([
-            "type": "hello", "source": "mac",
-            "device": deviceName ?? "unknown", "caps": ["release", "disarm"],
-        ])
+        var hello: [String: Any] = ["type": "hello", "source": "mac", "caps": ["release", "disarm"]]
+        // Only a band we are streaming from right now: a stale name here
+        // would tell the daemon we hold a band we already lost.
+        if let name = deviceName { hello["device"] = name }
+        sendJSON(hello)
         flush()
         schedulePing(webSocketTask)
     }
@@ -111,6 +126,7 @@ final class SocketLeg: NSObject, URLSessionWebSocketDelegate {
                    let data = text.data(using: .utf8),
                    let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                    let type = json["type"] as? String {
+                    self.handlePin(type, json)
                     self.onCommand?(type)
                 }
                 self.receiveLoop(t)
@@ -118,6 +134,18 @@ final class SocketLeg: NSObject, URLSessionWebSocketDelegate {
                 self.dropAndRetry("receive failed: \(err.localizedDescription)")
             }
         }
+    }
+
+    private func handlePin(_ type: String, _ json: [String: Any]) {
+        let isReply = ["ok", "standdown", "disarm"].contains(type)
+        if type == "band" {
+            onPin?(json["name"] as? String) // null name = cleared
+        } else if isReply && awaitingHelloReply {
+            onPin?(json["band"] as? String)
+        } else if json["band"] != nil {
+            onPin?(json["band"] as? String) // later pushes only when they name it
+        }
+        if isReply { awaitingHelloReply = false }
     }
 
     // Generation-safe: the chain carries the task it was scheduled for and
@@ -214,8 +242,14 @@ final class BleLeg: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         .appendingPathComponent(".claude/channels/health/relay.disarmed")
     // Only bind devices matching this name fragment. Defaulting to any nearby
     // 0x180D broadcaster would stream a STRANGER'S heart rate into the archive
-    // the first time the band is slow to advertise at a gym.
+    // the first time the band is slow to advertise at a gym. The fragment is
+    // only the fallback: a daemon pin (exact name) replaces it, because every
+    // WHOOP at the gym matches "WHOOP" (Nov 30: the phone bound a stranger's).
     private let deviceFilter = ProcessInfo.processInfo.environment["HEALTH_RELAY_DEVICE"] ?? "WHOOP"
+    private var bandPin: String? // in memory: the daemon resends it on every hello reply
+    // Advertised local names by peripheral: CoreBluetooth's p.name can be a
+    // cached GAP name, while the pin is defined on the advertised name.
+    private var advNames: [UUID: String] = [:]
 
     init(socket: SocketLeg) {
         self.socket = socket
@@ -249,14 +283,42 @@ final class BleLeg: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
             log("bluetooth state: \(c.state.rawValue) (waiting)")
             if peripheral != nil {
                 peripheral = nil
+                socket.setDevice(nil)
                 socket.sendJSON(["type": "status", "connected": false])
             }
+        }
+    }
+
+    private func bandName(_ p: CBPeripheral) -> String? { advNames[p.identifier] ?? p.name }
+
+    private func matchesBand(_ p: CBPeripheral) -> Bool {
+        let name = (bandName(p) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if let pin = bandPin { return name.caseInsensitiveCompare(pin) == .orderedSame }
+        return name.uppercased().contains(deviceFilter.uppercased())
+    }
+
+    private var wanted: String { bandPin.map { "pinned band \($0)" } ?? "\(deviceFilter) device" }
+
+    /// Daemon pin (hello reply or 'band' push). nil/empty clears it. A held or
+    /// pending band the pin rules out is dropped now, not at its next blip.
+    func setPin(_ raw: String?) {
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let pin: String? = trimmed.isEmpty ? nil : trimmed
+        if pin != bandPin {
+            bandPin = pin
+            log(pin.map { "band pin set: \($0) (exact name match)" }
+                ?? "band pin cleared (any name containing \(deviceFilter))")
+        }
+        if let p = peripheral, !matchesBand(p) {
+            log("holding \(bandName(p) ?? "unnamed"), not the \(wanted); dropping and rescanning")
+            resetAndRescan(p)
         }
     }
 
     private func resetAndRescan(_ p: CBPeripheral) {
         central.cancelPeripheralConnection(p)
         peripheral = nil
+        socket.setDevice(nil)
         socket.sendJSON(["type": "status", "connected": false])
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.startScan() }
     }
@@ -283,6 +345,7 @@ final class BleLeg: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         if let p = peripheral {
             central.cancelPeripheralConnection(p)
             peripheral = nil
+            socket.setDevice(nil)
             socket.sendJSON(["type": "status", "connected": false])
         }
         log("disarm: band surrendered (yield); idle until rearm")
@@ -310,8 +373,9 @@ final class BleLeg: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         guard !disarmed, !awaitingVerdict else { return }
         guard central.state == .poweredOn else { return }
         guard peripheral == nil else { return }
-        log("scanning for \(deviceFilter) broadcasting Heart Rate (is Broadcast HR on in the WHOOP app?)")
+        log("scanning for \(wanted) broadcasting Heart Rate (is Broadcast HR on in the WHOOP app?)")
         discovered.removeAll()
+        advNames.removeAll()
         central.scanForPeripherals(withServices: [HR_SERVICE])
         connectTimer?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.pickAndConnect() }
@@ -321,13 +385,11 @@ final class BleLeg: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
     private func pickAndConnect() {
         guard !disarmed, peripheral == nil else { return }
-        let matches = discovered.filter {
-            ($0.name ?? "").uppercased().contains(deviceFilter.uppercased())
-        }
+        let matches = discovered.filter { matchesBand($0) }
         guard let pick = matches.first else {
             if !discovered.isEmpty {
-                let seen = discovered.map { $0.name ?? "unnamed" }.joined(separator: ", ")
-                log("no \(deviceFilter) device found (ignoring: \(seen)); still scanning")
+                let seen = discovered.map { bandName($0) ?? "unnamed" }.joined(separator: ", ")
+                log("no \(wanted) found (ignoring: \(seen)); still scanning")
             }
             let work = DispatchWorkItem { [weak self] in self?.pickAndConnect() }
             connectTimer = work
@@ -339,7 +401,7 @@ final class BleLeg: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         pick.delegate = self
         connectGeneration += 1
         let gen = connectGeneration
-        log("connecting to \(pick.name ?? "unnamed") [\(pick.identifier)]")
+        log("connecting to \(bandName(pick) ?? "unnamed") [\(pick.identifier)]")
         central.connect(pick)
         // CoreBluetooth's connect never times out on its own; a band that
         // vanished after discovery would wedge the relayer forever.
@@ -353,8 +415,11 @@ final class BleLeg: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
     func centralManager(_ c: CBCentralManager, didDiscover p: CBPeripheral,
                         advertisementData: [String: Any], rssi: NSNumber) {
+        if let adv = advertisementData[CBAdvertisementDataLocalNameKey] as? String, !adv.isEmpty {
+            advNames[p.identifier] = adv
+        }
         if !discovered.contains(where: { $0.identifier == p.identifier }) {
-            log("found \(p.name ?? "unnamed") [\(p.identifier)] rssi \(rssi)")
+            log("found \(bandName(p) ?? "unnamed") [\(p.identifier)] rssi \(rssi)")
             discovered.append(p)
         }
     }
@@ -368,13 +433,29 @@ final class BleLeg: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
             peripheral = nil
             return
         }
-        log("connected to \(p.name ?? "unnamed")")
-        socket.setDevice(p.name)
-        socket.sendJSON(["type": "status", "connected": true, "device": p.name ?? "unnamed"])
+        // A connect for an attempt we already dropped (pin change, reset)
+        // must not be adopted: it may be the stranger the pin just ruled out.
+        guard let held = peripheral, held.identifier == p.identifier else {
+            log("connect completed for a dropped attempt (\(bandName(p) ?? "unnamed")); cancelling")
+            c.cancelPeripheralConnection(p)
+            return
+        }
+        if !matchesBand(p) {
+            log("connected to \(bandName(p) ?? "unnamed"), not the \(wanted); dropping and rescanning")
+            resetAndRescan(p)
+            return
+        }
+        // No status yet: a raw link is not a feed. connected:true waits for
+        // the Heart Rate subscribe (didUpdateNotificationStateFor), so a band
+        // whose broadcast is dead never reads as connected in the daemon log.
+        log("connected to \(bandName(p) ?? "unnamed"), discovering Heart Rate")
         p.discoverServices([HR_SERVICE])
     }
 
     func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
+        // A cancelled attempt (pin, watchdog) failing late must not clear the
+        // newer band we are connecting to now, nor kill its timeout.
+        if let cur = peripheral, cur.identifier != p.identifier { return }
         log("connect failed: \(error?.localizedDescription ?? "unknown")")
         connectGeneration += 1 // invalidate the pending connect-timeout
         peripheral = nil
@@ -382,8 +463,15 @@ final class BleLeg: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 
     func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
+        // A late disconnect from a band we already dropped must not clobber
+        // the attempt that replaced it (nor its connect-timeout generation).
+        if let held = peripheral, held.identifier != p.identifier {
+            log("stale disconnect from \(bandName(p) ?? "unnamed") (now on \(bandName(held) ?? "unnamed")); ignoring")
+            return
+        }
         log("band disconnected\(error != nil ? " (\(error!.localizedDescription))" : "")")
         connectGeneration += 1
+        socket.setDevice(nil)
         socket.sendJSON(["type": "status", "connected": false])
         peripheral = nil
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.startScan() }
@@ -409,17 +497,34 @@ final class BleLeg: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         }
         p.setNotifyValue(true, for: ch)
         lastNotifyAt = Date() // arm the silence watchdog from subscribe time
-        log("subscribed to Heart Rate Measurement, streaming")
+        log("subscribing to Heart Rate Measurement")
     }
 
     func peripheral(_ p: CBPeripheral, didUpdateNotificationStateFor ch: CBCharacteristic, error: Error?) {
+        guard ch.uuid == HR_MEASUREMENT else { return }
         if let error = error {
             log("notify subscription failed (\(error.localizedDescription)), resetting")
             resetAndRescan(p)
+            return
         }
+        guard let held = peripheral, held.identifier == p.identifier else { return }
+        guard ch.isNotifying else {
+            log("Heart Rate notify not enabled, resetting")
+            resetAndRescan(p)
+            return
+        }
+        // Only now is the band a feed: this is the status the daemon trusts.
+        let name = bandName(p) ?? "unnamed"
+        log("subscribed to Heart Rate Measurement on \(name), streaming")
+        socket.setDevice(name)
+        socket.sendJSON(["type": "status", "connected": true, "device": name])
     }
 
     func peripheral(_ p: CBPeripheral, didUpdateValueFor ch: CBCharacteristic, error: Error?) {
+        // Only the band we hold: a dropped stranger (pin, watchdog) can still
+        // deliver a few notifications before its cancel completes, and the
+        // daemon has already cleared its guard on our connected:false.
+        guard let held = peripheral, held.identifier == p.identifier else { return }
         guard error == nil, let data = ch.value else { return }
         lastNotifyAt = Date()
         socket.sendJSON([
@@ -436,6 +541,7 @@ let config = Config.load()
 let socket = SocketLeg(config: config)
 socket.connect()
 let ble = BleLeg(socket: socket)
+socket.onPin = { pin in ble.setPin(pin) }
 socket.onCommand = { type in
     switch type {
     case "release": ble.release()
@@ -446,9 +552,13 @@ socket.onCommand = { type in
     case "rearm", "ok": ble.rearm()
     default: break
     }
-    // Whatever the daemon said, the verdict is in: the launch gate can lift
-    // (disarm above already vetoed scanning if that was the verdict).
-    ble.verdictArrived("daemon verdict: \(type)")
+    // A verdict is in: the launch gate can lift (disarm above already vetoed
+    // scanning if that was the verdict). A 'band' push is not a verdict: at a
+    // hello where the pin just changed it lands BEFORE the disarm reply, and
+    // lifting the gate on it would scan for a few ms mid-yield.
+    if ["ok", "standdown", "disarm", "rearm", "release", "resume", "pause"].contains(type) {
+        ble.verdictArrived("daemon verdict: \(type)")
+    }
 }
 DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
     ble.verdictArrived("timeout, daemon unreachable; capture-first")
