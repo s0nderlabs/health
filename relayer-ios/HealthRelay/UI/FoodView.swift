@@ -1600,7 +1600,7 @@ struct HistorySheet: View {
     }
 
     /// Past days only, against TODAY as of this render (a list loaded before
-    /// the 04:00 rollover, or from an older daemon that still sent today,
+    /// the day rollover, or from an older daemon that still sent today,
     /// never opens today read-only).
     private var pastDays: [FoodHistoryDay]? {
         let today = store.today

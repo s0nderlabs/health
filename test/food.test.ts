@@ -1607,3 +1607,72 @@ describe('Nov 22 fixes: evening anchors and weighin_replace', () => {
     expect(() => food.replaceWeighin({})).toThrow(/uuid or measured_at/)
   })
 })
+
+describe('food day rollover change (Dec 1 2026: 04:00 -> 03:00 for sahur)', () => {
+  const dateOf = (h: ReturnType<typeof harness>, id: number) =>
+    (h.store.db.query('SELECT date FROM meals WHERE id = ?').get(id) as { date: string }).date
+  const insert = (h: ReturnType<typeof harness>, ms: number, R: number) =>
+    h.food.book.insertMeal({
+      client_id: null,
+      source: 'chat',
+      logged_at: new Date(ms).toISOString(),
+      eaten_at: new Date(ms).toISOString(),
+      date: foodDay(ms, R),
+      note: null,
+    })
+  const setHour = (h: ReturnType<typeof harness>, R: number) => {
+    const cfg = { ...DEFAULT_CONFIG.food, rollover_hour: R }
+    ;(h.food as unknown as { deps: { getConfig: () => typeof cfg } }).deps.getConfig = () => cfg
+    return cfg
+  }
+
+  test('default is 03:00: a 03:30 sahur lands on the day it fuels, a 00:30 dinner on the day before', () => {
+    expect(DEFAULT_CONFIG.food.rollover_hour).toBe(3)
+    expect(foodDay(local(2026, 12, 3, 3, 30), 3)).toBe('2026-12-03')
+    expect(foodDay(local(2026, 12, 3, 2, 59), 3)).toBe('2026-12-02')
+    expect(foodDay(local(2026, 12, 3, 0, 30), 3)).toBe('2026-12-02')
+  })
+
+  test('a changed hour re-stamps past meals once; the last 24 h keep the day they were logged on', () => {
+    const h = harness(local(2026, 12, 1, 4, 30))
+    const old = setHour(h, 4)
+    const sahurPast = insert(h, local(2026, 11, 29, 3, 5), 4) // stamped Nov 28 under 04:00
+    const lunch = insert(h, local(2026, 11, 29, 12, 0), 4)
+    const sahurTonight = insert(h, local(2026, 12, 1, 3, 30), 4) // stamped Nov 30, planned around it
+    expect(h.food.syncRollover().moved).toEqual([]) // same hour: nothing to do
+    expect(dateOf(h, sahurPast)).toBe('2026-11-28')
+
+    const next = setHour(h, 3)
+    h.pushes.length = 0
+    h.food.onConfigChanged(old, next)
+    expect(dateOf(h, sahurPast)).toBe('2026-11-29')
+    expect(dateOf(h, lunch)).toBe('2026-11-29')
+    expect(dateOf(h, sahurTonight)).toBe('2026-11-30') // kept: inside ROLLOVER_KEEP_MS
+    const pushed = h.pushes.map((p) => p.date)
+    expect(pushed).toContain('2026-11-28')
+    expect(pushed).toContain('2026-11-29')
+    // Idempotent: the hour is recorded, a second pass moves nothing.
+    expect(h.food.syncRollover().moved).toEqual([])
+    // New meals stamp with the new hour.
+    expect(h.food.parseAt(new Date(local(2026, 12, 1, 3, 40)).toISOString())!.date).toBe('2026-12-01')
+  })
+
+  test('boot after the upgrade: no recorded hour = meals were stamped at 04:00, re-stamped to the configured 03:00', () => {
+    const h = harness(local(2026, 12, 5, 12))
+    const legacy = insert(h, local(2026, 11, 29, 3, 5), 4)
+    const r = h.food.syncRollover()
+    expect(r.from).toBe(4)
+    expect(r.to).toBe(3)
+    expect(r.moved).toEqual([{ id: legacy, from: '2026-11-28', to: '2026-11-29' }])
+    expect(dateOf(h, legacy)).toBe('2026-11-29')
+  })
+
+  test('a fresh install on the default records the hour and moves nothing', () => {
+    const h = harness(local(2026, 12, 5, 12))
+    const m = insert(h, local(2026, 12, 4, 3, 30), 3)
+    expect(h.food.syncRollover().moved).toEqual([])
+    setHour(h, 3)
+    expect(h.food.syncRollover().moved).toEqual([])
+    expect(dateOf(h, m)).toBe('2026-12-04')
+  })
+})

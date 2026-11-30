@@ -248,6 +248,13 @@ const food = new FoodService({
 // Boot: run the weigh-in rules over stored rows (they used to run only on
 // ingest). Confounder records are personal: they are added at runtime with
 // health__meal confounder_add, never seeded from source.
+// meals.date follows food.rollover_hour: a changed hour re-stamps past meals
+// once (and the weigh-in rules below then re-decide on the new day cut).
+try {
+  food.syncRollover()
+} catch (err) {
+  log(`food: rollover sync failed: ${err}`)
+}
 try {
   // The friend rule FIRST (a housemate's weigh-in must never pair), then the
   // S400 fat calibration (pre-v0.19.1 S400 rows were backfilled at store

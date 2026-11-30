@@ -297,7 +297,8 @@ export interface HealthConfig {
   // skill in the user's main session; empty = default <runtime dir>/plan.json.
   plan_path: string
   // Food log (calorie + protein tracker). The day rolls over at rollover_hour
-  // local time, so a 00:30 dinner counts toward the previous day. The kcal
+  // local time (default 03:00), so a 00:30 dinner counts toward the previous
+  // day and a 03:30 sahur toward the day it fuels. The kcal
   // target only exists once the baseline (logged intake + weigh-in trend)
   // says what maintenance is; protein has a fixed target from day one.
   /** Money notifications. own_names = HIS names as banks print them (local
@@ -446,7 +447,7 @@ export const DEFAULT_CONFIG: HealthConfig = {
   money: { own_names: [] },
   food: {
     protein_target_g: 165,
-    rollover_hour: 4,
+    rollover_hour: 3,
     deficit_kcal: 400,
     weighins_from: null,
   },

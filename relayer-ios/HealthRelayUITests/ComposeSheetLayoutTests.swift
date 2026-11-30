@@ -260,12 +260,12 @@ final class FoodMultiPhotoTests: XCTestCase {
         XCTAssertFalse(el(app, "history.day.\(foodToday())").exists, "today listed (and openable read-only)")
     }
 
-    /// The app's food day: the date 4 hours ago (04:00 rollover), local zone.
+    /// The app's food day: the date 3 hours ago (03:00 rollover), local zone.
     private func foodToday() -> String {
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd"
         f.locale = Locale(identifier: "en_US_POSIX")
-        return f.string(from: Date().addingTimeInterval(-4 * 3600))
+        return f.string(from: Date().addingTimeInterval(-3 * 3600))
     }
 
     private func firstKcal(_ label: String) -> String? {

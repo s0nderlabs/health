@@ -356,7 +356,9 @@ Talk to it (`/health config`) or edit `~/.config/health/config.json`:
 event class toggles, thresholds, quiet hours, daily event budget, poll
 interval, webhook port/path, live-ingest port/max-HR/session threshold, and
 the food log (`food.protein_target_g`, `food.rollover_hour` for when the
-food day ends, `food.deficit_kcal` subtracted from measured maintenance).
+food day ends, default 03:00, and a change re-files past meals at the next
+config set or daemon start, `food.deficit_kcal` subtracted from measured
+maintenance).
 
 ## Data + security posture
 

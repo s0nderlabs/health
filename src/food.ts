@@ -381,6 +381,13 @@ const REPLAY_FAT = 0.00005
 /** S400 against S400: the raw open-formula fat % at 2 dp. */
 const REPLAY_RAW_PCT = 0.005
 const CAL_META = 'food_energy_calibration'
+/** The rollover_hour meals.date was last stamped with (absent = never
+ *  recorded, i.e. the pre-0.27 default, LEGACY_ROLLOVER_HOUR). */
+const ROLLOVER_META = 'food_rollover_hour'
+const LEGACY_ROLLOVER_HOUR = 4
+/** On a rollover change, meals eaten this recently keep the day they were
+ *  logged on: tonight's sahur was planned around the old rule. */
+export const ROLLOVER_KEEP_MS = 24 * 3_600_000
 const GOAL_META = 'food_goal'
 /** The outlier rule: active from 3 included readings; a reading further from
  *  the latest included one than 2.5 kg + 0.3 kg per day elapsed (capped at
@@ -429,8 +436,8 @@ const MORNING_FROM_MIN = 3 * 60 + 30
 const MORNING_TO_MIN = 9 * 60
 /** Where the fasted check starts looking for a meal before a reading: the
  *  later of the reading's food-day start and its own morning (local 03:30).
- *  A 03:45 reading sits on the PREVIOUS food day (04:00 rollover), but last
- *  night's dinner never makes it "after a meal". */
+ *  With a rollover past 03:30 (e.g. 04:00) a 03:45 reading sits on the
+ *  PREVIOUS food day, but last night's dinner never makes it "after a meal". */
 export function fastedFromMs(ms: number, rolloverHour: number): number {
   const d = new Date(ms)
   const morning = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, MORNING_FROM_MIN).getTime()
@@ -1203,7 +1210,7 @@ export class FoodService {
         calibration_issue: calIssue,
         burn_kcal: meanBurn.length ? Math.round(meanBurnPer24h(meanBurn)) : null, // per 24 h of cycle, the factor's own scale
         burn_days: meanBurn.length,
-        coverage: exclusionStats(baselineDays, burns),
+        coverage: exclusionStats(baselineDays, burns, R),
         days: rows,
       },
       goal: this.goal(confs),
@@ -1230,11 +1237,13 @@ export class FoodService {
     const fresh =
       stored != null &&
       stored.method === CALIBRATION_METHOD && // an older method's factor is recomputed, not reused
+      (stored.rollover_hour ?? LEGACY_ROLLOVER_HOUR) === this.deps.getConfig().rollover_hour && // days were cut at another hour
       this.now() - Date.parse(stored.computed_at) < CALIBRATION_MAX_AGE_MS &&
       !(stored.provisional && !provisional)
     if (fresh && !refresh) return { cal: stored, issue: null }
     const c = compute()
     if (c.cal) {
+      c.cal.rollover_hour = this.deps.getConfig().rollover_hour
       this.deps.setMeta(CAL_META, JSON.stringify(c.cal))
       return c
     }
@@ -1373,10 +1382,38 @@ export class FoodService {
    *  rule (every rule runs, friend rule first; the calibration follows
    *  whenever a not-his verdict moved). */
   onConfigChanged(prev: FoodConfig, next: FoodConfig): void {
+    if (prev.rollover_hour !== next.rollover_hour) {
+      this.syncRollover()
+      this.settleWeighins({ recalibrate: false })
+      this.changed(this.today())
+    }
     if ((prev.weighins_from ?? null) !== (next.weighins_from ?? null)) {
       this.settleWeighins({ dateRuleChanged: true, recalibrate: false })
       this.changed(this.today())
     }
+  }
+
+  /** Keep meals.date on the configured rollover_hour. Run at boot and on a
+   *  rollover change: when the hour differs from the one the meals were
+   *  stamped with, every meal eaten more than ROLLOVER_KEEP_MS ago is
+   *  re-stamped (the baseline, the fast/eat split and history all read
+   *  meals.date); newer ones keep the day they were logged on. The stored
+   *  WHOOP calibration carries its own hour and is recomputed on a mismatch. */
+  syncRollover(): { from: number; to: number; moved: Array<{ id: number; from: string; to: string }> } {
+    const R = this.deps.getConfig().rollover_hour
+    const raw = this.deps.getMeta(ROLLOVER_META)
+    const stored = raw != null && raw !== '' ? Number(raw) : NaN
+    const prev = Number.isInteger(stored) ? stored : LEGACY_ROLLOVER_HOUR
+    if (prev === R) {
+      if (raw !== String(R)) this.deps.setMeta(ROLLOVER_META, String(R))
+      return { from: prev, to: R, moved: [] }
+    }
+    const moved = this.book.rebucket(R, new Date(this.now() - ROLLOVER_KEEP_MS).toISOString())
+    this.deps.setMeta(ROLLOVER_META, String(R))
+    const days = [...new Set(moved.flatMap((m) => [m.from, m.to]))].sort()
+    for (const d of days) this.changed(d)
+    this.log(`food: rollover ${prev}:00 -> ${R}:00, re-bucketed ${moved.length} meal(s) across ${days.length} day(s)`) // counts only
+    return { from: prev, to: R, moved }
   }
 
   targetKcal(): number | null {

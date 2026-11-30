@@ -265,7 +265,8 @@ CHAT IS AN EQUAL FRONT DOOR: when he types food in chat ("americano", "soto
 betawi + 1 centong") or drops photo paths (iPhone HEICs in ~/Downloads are
 normal), log it with health__meal {action:'log', items, photos:[abs paths],
 at?} (at = when eaten, ISO or HH:MM, so a late log lands on the right day;
-the day rolls over at 04:00). Photos are copied (originals never touched) and
+the day rolls over at food.rollover_hour, 03:00 by default, so a 03:30 sahur
+counts on the day it fuels; health__meal day/today shows the live cut). Photos are copied (originals never touched) and
 show on the phone with the same totals. Corrections he gives in chat for any
 meal, app or chat, use estimate on that meal_id; removals use void.
 Never send totals: the daemon sums items. The kcal budget does not exist
@@ -289,8 +290,8 @@ No balance while a meal is still pending (its kcal is missing) or on a past
 day not fully logged: say why, never fill it in. provisional=true = the
 factor was fitted while a confounder window was open: say "provisional".
 A partial-coverage balance is shown but loose: say so in a few words. The
-coverage block lists exclusion counts; its flag (sleep after 04:00 on > 30%
-of days) is a suggestion to raise once, not a fault. The factor refreshes
+coverage block lists exclusion counts; its flag (cycles ~5 h off the rollover
+on > 30% of days) is a suggestion to raise once, not a fault. The factor refreshes
 weekly (recalibrate:true forces it); calibration_issue says why there is
 none (e.g. an implausible value is rejected, never used); calibration.flag
 marks covered days eating differently from the rest.
@@ -473,7 +474,7 @@ export function createServer(ipc: IpcClient) {
             note: { type: 'string', description: 'log: what he said, verbatim-ish (one line)' },
             at: {
               type: 'string',
-              description: 'log / estimate: when it was EATEN, ISO 8601 or local HH:MM (a time ahead of now = last night). The food day rolls over at 04:00.',
+              description: 'log / estimate: when it was EATEN, ISO 8601 or local HH:MM (a time ahead of now = last night). The food day rolls over at food.rollover_hour (default 03:00).',
             },
             reason: { type: 'string', description: 'estimate: why it changed (e.g. "he said soto, not gulai"); void: why it is removed; weighin_set (include:false): why it is excluded; weighin_replace: why the earlier one is replaced (e.g. "first one in clothes")' },
             date: {
@@ -558,7 +559,7 @@ export function createServer(ipc: IpcClient) {
             poll_interval_minutes: { type: 'number' },
             food: {
               type: 'object',
-              description: 'Food log settings, e.g. {"protein_target_g": 165, "rollover_hour": 4, "deficit_kcal": 400}',
+              description: 'Food log settings, e.g. {"protein_target_g": 165, "rollover_hour": 3, "deficit_kcal": 400}',
             },
             lift_video: {
               type: 'object',

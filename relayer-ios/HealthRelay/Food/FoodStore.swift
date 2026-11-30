@@ -33,6 +33,9 @@ struct FoodDay: Codable, Equatable {
     /// Decoded LOSSY (see init(from:) below): a malformed energy object drops
     /// only the energy row, never the whole day.
     var energy: FoodEnergy? = nil
+    /// The daemon's food.rollover_hour (local hour the food day starts).
+    /// Optional: older daemons do not send it.
+    var rollover_hour: Int? = nil
 }
 
 extension FoodDay {
@@ -49,6 +52,7 @@ extension FoodDay {
         baseline = try c.decode(FoodBaseline.self, forKey: .baseline)
         weight = try c.decodeIfPresent(FoodWeight.self, forKey: .weight)
         energy = (try? c.decodeIfPresent(FoodEnergy.self, forKey: .energy)) ?? nil
+        rollover_hour = (try? c.decodeIfPresent(Int.self, forKey: .rollover_hour)) ?? nil
     }
 }
 
@@ -281,10 +285,26 @@ final class FoodStore: ObservableObject {
         }
     }
 
-    /// The phone's guess at the food day (04:00 rollover), only for the cache
-    /// check; the daemon's `today` is authoritative once fetched.
+    /// The phone's guess at the food day, only for the cache check and day
+    /// labels; the daemon's `today` is authoritative once fetched. The hour is
+    /// the daemon's last sent rollover_hour (03:00 until one arrives).
     static func localFoodDay(_ date: Date = Date()) -> String {
-        FoodFormat.dayParser.string(from: date.addingTimeInterval(-4 * 3600))
+        FoodFormat.dayParser.string(from: date.addingTimeInterval(-Double(rolloverHour) * 3600))
+    }
+
+    static let rolloverKey = "food.rolloverHour"
+    static let defaultRolloverHour = 3
+    /// The daemon's accepted range (food.rollover_hour 0-12).
+    static let validRollover = 0...12
+    static var rolloverHour: Int {
+        let h = UserDefaults.standard.object(forKey: rolloverKey) as? Int
+        return h.flatMap { validRollover.contains($0) ? $0 : nil } ?? defaultRolloverHour
+    }
+
+    /// Remember the daemon's hour (only a sane one; nil = an older daemon).
+    static func noteRollover(_ hour: Int?) {
+        guard let h = hour, validRollover.contains(h) else { return }
+        UserDefaults.standard.set(h, forKey: rolloverKey)
     }
 
     /// Today's food day: the daemon's once fetched, else the phone's guess.
@@ -324,6 +344,7 @@ final class FoodStore: ObservableObject {
                         : "Food log read failed (\(status))."
                     return
                 }
+                Self.noteRollover(decoded.rollover_hour)
                 self.noticeEstimates(decoded)
                 self.day = decoded
                 self.fetchedAt = Date()

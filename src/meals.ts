@@ -7,8 +7,10 @@
 //   estimating the same meal cannot silently overwrite each other.
 // - Totals and ranges are ALWAYS computed here from items; no caller ever
 //   supplies a total, so the cached sums on meals cannot drift from the items.
-// - The food day rolls over at rollover_hour local time (default 04:00): a
-//   00:30 dinner belongs to the previous day. Weigh-ins use the same day key.
+// - The food day rolls over at rollover_hour local time (default 03:00): a
+//   00:30 dinner belongs to the previous day, a 03:30 sahur to the day it
+//   fuels. Weigh-ins use the same day key. meals.date is stamped at write
+//   time; a rollover_hour change re-stamps it (rebucket, FoodService).
 // - Presets are expanded at write time (numbers copied onto the item), so
 //   editing a preset later never rewrites a meal already logged.
 
@@ -734,6 +736,29 @@ export class MealBook {
       // explicit flag (day_complete) overrides in both directions.
       complete: r.flag == null ? r.pending === 0 : r.flag === 1,
     }))
+  }
+
+  /** Re-stamp meals.date from eaten_at under rolloverHour, for meals eaten
+   *  before beforeIso (later ones keep the day they were logged on). Void
+   *  meals move too, so a later un-void never lands on a stale day. Returns
+   *  each moved meal with its old and new day. */
+  rebucket(rolloverHour: number, beforeIso: string): Array<{ id: number; from: string; to: string }> {
+    const rows = this.db
+      .query('SELECT id, eaten_at, date FROM meals WHERE eaten_at < ? ORDER BY id')
+      .all(beforeIso) as Array<{ id: number; eaten_at: string; date: string }>
+    const moved: Array<{ id: number; from: string; to: string }> = []
+    for (const r of rows) {
+      const t = Date.parse(r.eaten_at)
+      if (!Number.isFinite(t)) continue
+      const to = foodDay(t, rolloverHour)
+      if (to !== r.date) moved.push({ id: r.id, from: r.date, to })
+    }
+    if (moved.length) {
+      this.db.transaction(() => {
+        for (const m of moved) this.db.run('UPDATE meals SET date = ? WHERE id = ?', [m.to, m.id])
+      })()
+    }
+    return moved
   }
 
   setDayComplete(date: string, complete: boolean, now: string): void {

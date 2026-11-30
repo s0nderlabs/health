@@ -4,8 +4,8 @@
 // The rules (locked spec, Nov 16 2026):
 // - burn_kcal = WHOOP cycle kilojoule / 4.184. WHOOP is NEVER an input to the
 //   maintenance estimate; it is only scaled against it.
-// - Each cycle goes WHOLE to the food day (04:00 local rollover) it overlaps
-//   most. No pro-rata kJ split, ever.
+// - Each cycle goes WHOLE to the food day (rollover_hour local, 03:00 by
+//   default since Dec 1 2026, 04:00 before) it overlaps most. No pro-rata kJ split, ever.
 // - A food day is FULL coverage only when exactly one scored cycle claims it
 //   with >= 80% of that cycle's span inside the day, and no other cycle owns
 //   a big share of the day. The bound is symmetric: a cycle that spills more
@@ -14,7 +14,7 @@
 //   with a reason, and kept out of the calibration factor.
 // - Late sleep is NOT an exclusion (revised Nov 30 2026): a cycle IS a waking
 //   day (sleep onset to next sleep onset), and the claim already lands it on
-//   the food day it overlaps most. Sleep onset past 04:00 only shifts the
+//   the food day it overlaps most. Sleep onset past the rollover only shifts the
 //   window, and the symmetric 80% rule above already bounds how far (about
 //   4.8 h either way). What late sleep does change is cycle LENGTH (a 28 h
 //   cycle after a later night, a 20 h one after an earlier night), so the
@@ -178,9 +178,14 @@ export interface Calibration {
   flag: string | null
   /** CALIBRATION_METHOD at fit time (absent on factors from before Nov 30 2026). */
   method?: string
+  /** food.rollover_hour the factor's days were cut at (absent = a pre-Dec 1 2026
+   *  factor, read as food.ts LEGACY_ROLLOVER_HOUR). */
+  rollover_hour?: number
 }
 
 const r3 = (n: number) => Math.round(n * 1000) / 1000
+/** A local hour as "HH:00", wrapped into 0-23. */
+const hh = (h: number) => `${String((((h % 24) + 24) % 24)).padStart(2, '0')}:00`
 
 /** Calibration method marker: a stored factor without it predates the
  *  time-normalised burn and is recomputed instead of reused. */
@@ -402,6 +407,7 @@ export function balanceText(e: Pick<DayEnergy, 'balance_kcal' | 'balance_lo' | '
 export function exclusionStats(
   baselineDays: string[],
   burns: Map<string, DayBurn>,
+  rolloverHour: number,
 ): { days: number; full: number; excluded: Record<ExclusionReason, number>; rate: Record<ExclusionReason, number>; flag: string | null } {
   const excluded = Object.fromEntries(EXCLUSION_REASONS.map((r) => [r, 0])) as Record<ExclusionReason, number>
   let full = 0
@@ -415,7 +421,7 @@ export function exclusionStats(
   const rate = Object.fromEntries(EXCLUSION_REASONS.map((r) => [r, n ? Math.round((excluded[r] / n) * 100) / 100 : 0])) as Record<ExclusionReason, number>
   const flag =
     n >= MIN_FACTOR_DAYS && excluded.partial_day / n > PARTIAL_FLAG_RATE
-      ? `${excluded.partial_day} of ${n} baseline days had a WHOOP cycle more than ~5 h off the 04:00 food day (sleep before ~23:00 or after ~09:00, or a cycle over ~29 h or under ~19 h), so those days never calibrate.`
+      ? `${excluded.partial_day} of ${n} baseline days had a WHOOP cycle more than ~5 h off the ${hh(rolloverHour)} food day (sleep before ~${hh(rolloverHour - 5)} or after ~${hh(rolloverHour + 5)}, or a cycle over ~29 h or under ~19 h), so those days never calibrate.`
       : null
   return { days: n, full, excluded, rate, flag }
 }

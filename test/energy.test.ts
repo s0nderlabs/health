@@ -142,7 +142,9 @@ describe('burn mapping (cycle -> food day)', () => {
     days.forEach((d, i) =>
       burns.set(d, { date: d, burn_kcal: 3000, coverage: i < 5 ? 'partial' : 'full', reason: i < 5 ? 'partial_day' : null, cycle_ids: [i] }),
     )
-    expect(exclusionStats(days, burns).flag).toContain('5 of 10 baseline days had a WHOOP cycle more than ~5 h off')
+    expect(exclusionStats(days, burns, 3).flag).toContain('5 of 10 baseline days had a WHOOP cycle more than ~5 h off')
+    expect(exclusionStats(days, burns, 3).flag).toContain('off the 03:00 food day (sleep before ~22:00 or after ~08:00')
+    expect(exclusionStats(days, burns, 4).flag).toContain('off the 04:00 food day (sleep before ~23:00 or after ~09:00')
   })
 
   test('exclusion rate by reason + the partial_day flag above 30%', () => {
@@ -151,14 +153,14 @@ describe('burn mapping (cycle -> food day)', () => {
     days.forEach((d, i) =>
       burns.set(d, { date: d, burn_kcal: 3000, coverage: i < 4 ? 'partial' : 'full', reason: i < 4 ? 'partial_day' : null, cycle_ids: [i] }),
     )
-    const s = exclusionStats(days, burns)
+    const s = exclusionStats(days, burns, 3)
     expect(s.excluded.partial_day).toBe(4)
     expect(s.full).toBe(6)
     expect(s.rate.partial_day).toBe(0.4)
     expect(s.flag).toContain('never calibrate')
     burns.set(days[0], { ...burns.get(days[0])!, coverage: 'full', reason: null })
     burns.set(days[1], { ...burns.get(days[1])!, coverage: 'full', reason: null })
-    expect(exclusionStats(days, burns).flag).toBeNull() // 2 of 10
+    expect(exclusionStats(days, burns, 3).flag).toBeNull() // 2 of 10
   })
   test('a late-sleep run (asleep 02:38 to 07:50, cycles 20 to 28 h) all calibrates', () => {
     // Shape of a real upside-down week: onsets drift past 04:00 and back.

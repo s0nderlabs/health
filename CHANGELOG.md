@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.27.0 - 2026-12-01 (app 0.25.0)
+
+### Changed
+
+- **The food day starts at 03:00, not 04:00.** A sahur eaten 03:00 to 03:59
+  now counts on the day it fuels instead of the eat day before it, so the
+  fast-day / eat-day split stops skewing. `food.rollover_hour` still sets
+  it (default 3); late dinners up to 02:59 stay on the previous day.
+- **A rollover change re-stamps past meals.** At boot and on a
+  `food.rollover_hour` change through config_set, the daemon re-files every
+  meal under the new hour, except meals eaten in the last 24 h, which keep
+  the day they were logged on (a meal planned around the old rule stays
+  put). It records the hour it applied, so the pass runs once per change.
+  The weigh-in rules re-decide on the new cut. A hand edit of config.json
+  takes effect for past meals at the next daemon start.
+- **The WHOOP calibration follows the hour.** A stored factor records the
+  rollover it was fitted on and is recomputed when the hour changes; the
+  coverage flag names the live cut ("~5 h off the 03:00 food day").
+- **The app follows the daemon's hour.** Its food-day guess (cache check,
+  "Yesterday" label) uses the `rollover_hour` the daemon sends, 03:00 until
+  one arrives.
+
 ## 0.26.0 - 2026-12-01 (app 0.24.0, mac relay rebuilt)
 
 ### Added
