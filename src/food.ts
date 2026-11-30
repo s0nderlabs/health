@@ -139,6 +139,9 @@ export interface FoodDeps {
   /** WHOOP cycles overlapping [sinceIso, now] (end null = in progress),
    *  kcal = kilojoule / 4.184: the burn side of the energy balance. */
   whoopCyclesSince?: (sinceIso: string) => CycleRec[]
+  /** WHOOP main sleeps (naps left out) ending at or after sinceIso: the wake
+   *  times that anchor the first-wake weigh-in window. */
+  whoopSleepsSince?: (sinceIso: string) => Array<{ start: string; end: string }>
   now?: () => number
   log?: (msg: string) => void
 }
@@ -280,6 +283,7 @@ export function walkNotHis(
   masses: ReadonlyArray<NotHisRow>,
   sinceMs: number,
   manual: ReadonlySet<string>,
+  sleeps: readonly SleepSpan[] = [],
 ): { filed: Map<string, number>; disowned: Map<string, string> } {
   const reclaimed = reclaimedInstants(masses, manual)
   const disowned = disownedInstants(masses, manual, reclaimed)
@@ -290,15 +294,33 @@ export function walkNotHis(
     reclaimed.has(m.ts) ? 'mine' : disowned.has(m.ts) ? 'skip' : m.t < sinceMs ? 'fixed' : notHisCandidate(m.was) ? 'judge' : 'skip',
   )
   // Only a reading that could COUNT may anchor: measured in the morning
-  // window or the late fasted band. The date rule's tests anchor at any hour
+  // window, the late fasted band or the first-wake window. The date rule's tests anchor at any hour
   // (his deliberate readings before the protocol began: day one's afternoon
   // tests corroborate each other into the first strong anchor). An evening
   // "not a morning reading" is still judged (and filed when far off) but
   // never anchors and never corroborates a look-ahead: housemates weigh in at
   // night, and Nov 20 a housemate's 80.2 kg at 19:17 (3.8 kg off, so not
   // filed) became the anchor and filed his fasted 85.0 the next morning.
+  // A first-wake reading outside the clock windows anchors only when it is
+  // the FIRST step-on after that wake (his protocol: on waking, before
+  // anything): a housemate stepping on after him later that afternoon is in
+  // the window too, and must not anchor (the Nov 20 failure, by day).
+  // Computed once per walk (masses are time-ordered): the look-ahead below
+  // asks again for every candidate.
+  const firstWake = new Set<string>()
+  if (sleeps.length) {
+    for (let i = 0; i < masses.length; i++) {
+      const m = masses[i]
+      const wake = wakeAnchor(m.t, sleeps)
+      if (wake == null) continue
+      const from = Math.min(wake, m.t) - WAKE_SLACK_MS
+      let earlier = false
+      for (let k = i - 1; k >= 0 && masses[k].t >= from; k--) if (masses[k].ts !== m.ts) earlier = true
+      if (!earlier) firstWake.add(m.ts)
+    }
+  }
   const anchorable = (m: NotHisRow) =>
-    inMorningWindow(m.t) || inLateFastedBand(m.t) || (m.was != null && m.was.startsWith(EXCL_DATE_RULE))
+    inMorningWindow(m.t) || inLateFastedBand(m.t) || firstWake.has(m.ts) || (m.was != null && m.was.startsWith(EXCL_DATE_RULE))
   const lookAhead = (from: number, t: number): number | null => {
     let first: number | null = null, lo = Infinity, hi = -Infinity, n = 0, lastTs = ''
     for (let k = from; k < masses.length && masses[k].t <= t + NOT_HIS_LOOKAHEAD_MS; k++) {
@@ -415,6 +437,13 @@ export function fastedFromMs(ms: number, rolloverHour: number): number {
   const dayStart = dayBounds(foodDay(ms, rolloverHour), rolloverHour).start
   return Math.max(dayStart, morning > ms ? morning - 86_400_000 : morning)
 }
+/** The fasted check's start for a reading: its wake time when it is a
+ *  first-wake reading (a meal before he slept never makes it "after a
+ *  meal", one since waking does), else fastedFromMs. */
+export function fastedSinceMs(ms: number, rolloverHour: number, sleeps: readonly SleepSpan[]): number {
+  const wake = wakeAnchor(ms, sleeps)
+  return wake != null ? Math.min(wake, ms) : fastedFromMs(ms, rolloverHour)
+}
 
 const MANUAL_INCLUDE_META = 'weighin_manual_include'
 /** Per-metric body-composition models (JSON {metric: CalModel}); fat keeps
@@ -455,6 +484,49 @@ export function inLateFastedBand(ms: number): boolean {
   return min >= MORNING_TO_MIN && min < LATE_FASTED_TO_MIN
 }
 
+/** The first-wake window (Nov 30 2026, his protocol: weigh the moment he
+ *  wakes, even at noon): a reading within this long after a main WHOOP sleep
+ *  ends counts at any clock hour. The clock windows above still count too
+ *  (they cover a missing or late-synced sleep record). */
+export const WAKE_WINDOW_MS = 3 * 3_600_000
+/** WHOOP may close the sleep a few minutes after he is up: a reading this
+ *  close BEFORE the recorded end still belongs to that wake. */
+const WAKE_SLACK_MS = 15 * 60_000
+/** No main sleep ending this long before a reading = last night's sleep has
+ *  not synced yet (he is not awake 20 h on end). */
+const SLEEP_PENDING_MS = 20 * 3_600_000
+export interface SleepSpan {
+  start: number
+  end: number
+}
+/** The wake time a reading belongs to: the latest main sleep that began
+ *  before it and ended at most WAKE_WINDOW_MS before it (or up to
+ *  WAKE_SLACK_MS after it). Null = not a first-wake reading. */
+export function wakeAnchor(ms: number, sleeps: readonly SleepSpan[]): number | null {
+  let best: number | null = null
+  for (const s of sleeps) {
+    if (s.start < ms && s.end <= ms + WAKE_SLACK_MS && ms - s.end <= WAKE_WINDOW_MS && (best == null || s.end > best)) best = s.end
+  }
+  return best
+}
+/** "14:06", or "14:06 local" off WIB (the Mac on UTC+7). */
+function clockText(ms: number): string {
+  const d = new Date(ms)
+  return `${d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}${d.getTimezoneOffset() === -420 ? '' : ' local'}`
+}
+
+/** Whether last night's sleep is still missing for a reading at ms: WHOOP
+ *  sleeps are on record (the sleeps passed in reach back a week), but none
+ *  ended in the last 20 h. No sleeps at all = no WHOOP sleep feed, nothing
+ *  pending. */
+export function sleepPending(ms: number, sleeps: readonly SleepSpan[]): boolean {
+  return sleeps.length > 0 && !sleeps.some((s) => s.end <= ms + WAKE_SLACK_MS && ms - s.end <= SLEEP_PENDING_MS)
+}
+/** A reading in any counting window: the clock ones or first-wake. */
+export function inWeighWindow(ms: number, sleeps: readonly SleepSpan[]): boolean {
+  return inMorningWindow(ms) || inLateFastedBand(ms) || wakeAnchor(ms, sleeps) != null
+}
+
 const WEIGHIN_RECENT_MS = 36 * 3_600_000
 const WEIGHIN_MAX_PER_BATCH = 3
 
@@ -475,6 +547,10 @@ export function weighinEvent(
     body?: { line: string; visceral?: number; muscle_kg?: number } | null
     /** The friend rule: how far this reading sits from his anchor. */
     notHisOffKg?: number | null
+    /** A counted first-wake reading: the wake time (HH:MM). */
+    wake?: string | null
+    /** Not a morning reading, but last night's sleep has not synced yet. */
+    sleepPending?: boolean
   } = {},
 ): { content: string; meta: Record<string, string> } {
   const t = new Date(m.ts)
@@ -490,7 +566,9 @@ export function weighinEvent(
     content += excluded.startsWith(EXCL_TEST)
       ? ` Test reading, excluded (${excluded.slice(EXCL_TEST.length)}).`
       : excluded === EXCL_NOT_MORNING
-        ? ' Not a morning reading, excluded from the trend.'
+        ? extras.sleepPending
+          ? ' Outside the morning window and WHOOP has not synced your sleep yet: if you just woke, it counts once the sleep lands.'
+          : ' Not a morning reading, excluded from the trend.'
         : excluded === EXCL_REPEAT
           ? ' Repeat reading this morning, excluded from the trend (the first one counts).'
           : excluded === EXCL_SAME_INSTANT
@@ -513,7 +591,9 @@ export function weighinEvent(
   } else {
     content += ' First reading on record.'
   }
-  if (!excluded && inLateFastedBand(Date.parse(m.ts))) {
+  if (!excluded && extras.wake) {
+    content += ` Counted as your first reading after waking at ${extras.wake} (no meal logged since); log a meal before it and it drops out.`
+  } else if (!excluded && inLateFastedBand(Date.parse(m.ts))) {
     content += ' Counted as a late fasted reading (no meal logged before it); log an earlier meal and it drops out.'
   }
   const a = excluded ? null : extras.avg7
@@ -1518,6 +1598,50 @@ export class FoodService {
     return { received: clean.length, added, deleted: removed }
   }
 
+  /** Main WHOOP sleeps ending at or after sinceMs (empty when unwired). */
+  private mainSleeps(sinceMs: number): SleepSpan[] {
+    try {
+      return (this.deps.whoopSleepsSince?.(new Date(sinceMs).toISOString()) ?? [])
+        .map((s) => ({ start: Date.parse(s.start), end: Date.parse(s.end) }))
+        .filter((s) => Number.isFinite(s.start) && Number.isFinite(s.end) && s.end > s.start)
+    } catch (err) {
+      this.log(`sleep read for the weigh-in window failed: ${err}`)
+      return []
+    }
+  }
+
+  /** A WHOOP sleep landed: a reading taken on waking, before the sleep
+   *  synced, was filed "not a morning reading"; it counts now. Re-settle and
+   *  say so once for each recent reading that moved to counting. */
+  onSleep(): void {
+    try {
+      const recentIso = new Date(this.now() - WEIGHIN_RECENT_MS).toISOString()
+      const sleeps = this.mainSleeps(this.now() - WEIGHIN_RECENT_MS - WAKE_WINDOW_MS)
+      // Only a reading this sleep could move (a wake now anchors it): an
+      // evening reading stays put, and its settle pass would be wasted.
+      const before = this.book
+        .bodySamplesAll(recentIso)
+        .filter((r) => r.kind === 'mass' && r.excluded === EXCL_NOT_MORNING && wakeAnchor(Date.parse(r.ts), sleeps) != null)
+      if (!before.length) return
+      this.settleWeighins({ recalibrate: false })
+      const after = new Map(this.book.bodySamplesAll(recentIso).map((r) => [r.uuid, r.excluded]))
+      let moved = false
+      for (const r of before) {
+        if (after.get(r.uuid) !== null) continue
+        moved = true
+        const ms = Date.parse(r.ts)
+        const wake = wakeAnchor(ms, sleeps)
+        this.deps.emit('body.weighin', `body.weighin:wake:${r.source ?? '?'}:${r.ts}`, {
+          content: `Weigh-in ${clockText(ms)}: ${r.value.toFixed(1)} kg now counts as your first reading after waking${wake != null ? ` at ${clockText(wake)}` : ''} (WHOOP synced the sleep after it).`,
+          meta: { kg: r.value.toFixed(1), measured_at: r.ts, source: r.source ?? 'unknown source', recounted: 'wake' },
+        })
+      }
+      if (moved) this.changed(this.today())
+    } catch (err) {
+      this.log(`weigh-in re-check after a sleep failed: ${err}`)
+    }
+  }
+
   /** recalibrateScale, logged instead of thrown (an ingest never fails on it). */
   private recalibrateQuietly(): void {
     try {
@@ -1712,9 +1836,11 @@ export class FoodService {
    *  below (after a meal, possible replay) and the date rule on a
    *  weighins_from change. In order:
    *  1. date rule: before food.weighins_from = a TEST reading;
-   *  2. window: measured outside 03:30-14:00 local = not a morning reading
-   *     (09:00-14:00 is the late fasted band: it counts only when no meal
-   *     came before it, which the after-a-meal rule below decides);
+   *  2. window: measured outside 03:30-14:00 local AND not within 3 h of a
+   *     main WHOOP sleep's end = not a morning reading (09:00-14:00 is the
+   *     late fasted band; the first-wake window covers a noon wake-up: both
+   *     count only when no meal came before them, which the after-a-meal
+   *     rule below decides, from the wake time for a first-wake reading);
    *  3. outlier: far from the last counted reading = possible other person
    *     (from 3 earlier counted readings; two agreeing days = a real shift);
    *  3b. re-measured: the S400's second take of one step-on (another S400
@@ -1754,18 +1880,27 @@ export class FoodService {
     this.book.liftExactExclusions(REDECIDED_EXCLUSIONS, sinceIso)
     const from = this.deps.getConfig().weighins_from ?? null
     const validFrom = isDayKey(from) ? from : null
+    const sleeps = this.mainSleeps(Date.parse(sinceIso) - WAKE_WINDOW_MS)
     // The late fasted band (09:00-14:00) came after some readings in it were
     // stored "not a morning reading": re-judge those (the meal check decides
     // them now). Only on or after weighins_from: before it every reading is a
     // test anyway, and with no date rule set, older rows predate meal logging
-    // ("no meal logged" would mean nothing), so their verdicts stay.
-    if (validFrom) {
-      const stale = this.book
-        .bodySamplesAll(sinceIso)
-        .filter((r) => r.excluded === EXCL_NOT_MORNING && foodDay(Date.parse(r.ts), 0) >= validFrom && inLateFastedBand(Date.parse(r.ts)))
-        .map((r) => r.uuid)
-      if (stale.length) this.book.setBodyExcluded(stale, null)
-    }
+    // ("no meal logged" would mean nothing), so their verdicts stay. The
+    // first-wake window joins it: a sleep that synced after the reading
+    // re-judges it here. With no date rule, only a recent first-wake reading
+    // is re-judged (the one a late-synced sleep just placed): older rows keep
+    // their verdicts, as above.
+    const recentMs = this.now() - WEIGHIN_RECENT_MS
+    const stale = this.book
+      .bodySamplesAll(sinceIso)
+      .filter((r) => {
+        if (r.excluded !== EXCL_NOT_MORNING) return false
+        const t = Date.parse(r.ts)
+        if (validFrom) return foodDay(t, 0) >= validFrom && (inLateFastedBand(t) || wakeAnchor(t, sleeps) != null)
+        return t >= recentMs && wakeAnchor(t, sleeps) != null
+      })
+      .map((r) => r.uuid)
+    if (stale.length) this.book.setBodyExcluded(stale, null)
     const manual = this.manualIncludes()
     let outlierFiled = false
     // Normally one walk. A take filed re-measured against a rival that this
@@ -1790,12 +1925,12 @@ export class FoodService {
         if (validFrom && day < validFrom) {
           const label = new Date(`${validFrom}T12:00:00`).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' })
           reason = `${EXCL_DATE_RULE} on ${label}`
-        } else if (!inMorningWindow(ms) && !inLateFastedBand(ms)) {
+        } else if (!inWeighWindow(ms, sleeps)) {
           reason = EXCL_NOT_MORNING
         } else if (this.isReplay(m)) {
           // A re-synced copy of the previous reading must never count twice.
           reason = EXCL_REPLAY
-        } else if (this.book.mealBetween(new Date(fastedFromMs(ms, rollover)).toISOString(), m.ts)) {
+        } else if (this.book.mealBetween(new Date(fastedSinceMs(ms, rollover, sleeps)).toISOString(), m.ts)) {
           reason = EXCL_AFTER_MEAL
         } else if (reclaimed.has(m.ts)) {
           // He counted another source's copy of this very weigh-in by hand.
@@ -1845,7 +1980,7 @@ export class FoodService {
       .map((r) => ({ uuid: r.uuid, ts: r.ts, t: Date.parse(r.ts), value: r.value, source: r.source, was: r.excluded }))
       .sort(compareWeighins)
     const manual = this.manualIncludes()
-    const { filed, disowned } = walkNotHis(masses, sinceMs, manual)
+    const { filed, disowned } = walkNotHis(masses, sinceMs, manual, this.mainSleeps(sinceMs - NOT_HIS_ANCHOR_MS))
     this.notHisOff = filed
     // A weigh-in = its mass + fat samples (same source + instant).
     const weighins = new Map<string, string[]>()
@@ -2421,6 +2556,7 @@ export class FoodService {
       .sort((a, b) => a.ts.localeCompare(b.ts))
       .slice(-WEIGHIN_MAX_PER_BATCH)
     const model = masses.some((m) => m.source === SCALE_SOURCE) ? this.scaleModel() : null
+    const sleeps = masses.length ? this.mainSleeps(now - 7 * 86_400_000) : []
     const freshUuids = new Set(fresh.map((s) => s.uuid))
     for (const m of masses) {
       // One step-on the S400 measured twice is announced once: never the
@@ -2440,6 +2576,12 @@ export class FoodService {
       // Maybe someone else's (filed as not his, or a possible other person):
       // never his composition line either, as on the Body tab.
       const notHis = mayNotBeHis(excluded)
+      const ms = Date.parse(m.ts)
+      const wake = !excluded && !inMorningWindow(ms) ? wakeAnchor(ms, sleeps) : null
+      const wakeExtras = {
+        ...(wake != null ? { wake: clockText(wake) } : {}),
+        ...(excluded === EXCL_NOT_MORNING && sleepPending(ms, sleeps) ? { sleepPending: true } : {}),
+      }
       const extras = {
         ...(excluded
           ? {}
@@ -2447,6 +2589,7 @@ export class FoodService {
         ...(provenance ? { fatCalibration: provenance } : {}),
         ...(m.source === SCALE_SOURCE && !notHis ? { body: this.bodyLineFor(m.uuid, freshFat ? (this.book.fatAt(m.ts, m.source) ?? freshFat.value) : null) } : {}),
         ...(excluded === EXCL_NOT_HIS ? { notHisOffKg: this.notHisOffKg(m) } : {}),
+        ...wakeExtras,
       }
       this.deps.emit('body.weighin', `body.weighin:${m.source ?? '?'}:${m.ts}`, weighinEvent(m, fat, prev, excluded, extras))
     }

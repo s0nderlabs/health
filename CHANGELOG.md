@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.24.0 - 2026-11-30
+
+### Added
+
+- **First-wake weigh-in window.** A reading now counts at any clock hour when
+  it falls within 3 h after a main WHOOP sleep ends (naps left out), so a
+  noon wake-up after sleeping past dawn weighs in like a morning. The clock
+  windows (03:30-09:00, and 09:00-14:00 with no meal before it) still count
+  and cover a missing sleep record. The fasted check for a first-wake
+  reading starts at the wake: a meal before sleep never excludes it, one
+  since waking does. Repeat, outlier, replay and same-instant rules are
+  unchanged.
+- **Late-synced sleeps re-count.** WHOOP syncs the sleep after he is up, so a
+  reading taken on waking can arrive first: its event says it counts once
+  the sleep lands, and when it does the rules re-run and one short
+  `body.weighin` (meta `recounted=wake`) says it now counts.
+
+### Changed
+
+- **Friend-rule anchor.** A first-wake reading outside the clock windows
+  anchors only when it is the first step-on after that wake, so a
+  housemate weighing in later that afternoon never becomes the anchor.
+
 ## 0.23.1 - 2026-11-30
 
 ### Changed

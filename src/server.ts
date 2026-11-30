@@ -11,7 +11,7 @@ import { DB_PATH } from './config.js'
 import { existsSync } from 'fs'
 import { readPhotoFiles } from './photos.js'
 
-const VERSION = '0.23.1'
+const VERSION = '0.24.0'
 
 const INSTRUCTIONS = `
 health: WHOOP recovery, sleep, and strain as a live channel. The daemon on this
@@ -315,6 +315,12 @@ once 3 readings count, and the active confounders line. Readings after a
 meal logged that food day ("after a meal") and exact repeats of the previous
 reading in both weight and fat ("possible replay") are excluded but still
 announced: mention it in one line, he can include one with weighin_set.
+A reading counts in the clock morning window (03:30-09:00, or 09:00-14:00
+with no meal before it) OR within 3 h after a main WHOOP sleep ends, at any
+hour (his first-wake reading when he sleeps after subuh; a meal since waking
+excludes it). One taken before WHOOP synced the sleep is filed "not a
+morning reading" and counts on its own once the sleep lands (a short
+body.weighin with meta recounted=wake says so).
 Only the FIRST morning reading counts ("repeat: a morning reading already
 counts today"); when he says a later one is the right one (the first was in
 clothes, a botched step-on), health__meal {action:'weighin_replace',

@@ -64,7 +64,8 @@ WHOOP band ──(BLE Broadcast HR)──> health-relay ──(WS, raw frames)�
   fat and the change from your last counted reading. Readings that should
   not drive the trend (a test before your start date, outside the morning
   window (a late first reading before 14:00 still counts when no meal came
-  before it), a second reading that morning, or far enough off to be someone
+  before it, and so does one within 3 h of waking from your main WHOOP
+  sleep, at any hour), a second reading that morning, or far enough off to be someone
   else) are still shown, labelled and excluded; you can flip any of them.
   There is no calorie
   target until your own logs and weigh-in trend have measured maintenance

@@ -224,6 +224,11 @@ const food = new FoodService({
   broadcast: (msg) => {
     liveListener.broadcast(msg)
   },
+  // Main sleeps (naps out): their ends anchor the first-wake weigh-in window.
+  whoopSleepsSince: (sinceIso) =>
+    store.db
+      .query('SELECT start, end FROM sleeps WHERE nap = 0 AND end IS NOT NULL AND end >= ? ORDER BY start ASC')
+      .all(sinceIso) as Array<{ start: string; end: string }>,
   // Every cycle overlapping the range, the in-progress one included (end
   // NULL): the energy mapping decides coverage, never this query.
   whoopCyclesSince: (sinceIso) =>
@@ -575,6 +580,8 @@ const onFact = (fact: Fact): void => {
       scheduleDelivery()
     }
     engine.onFact(fact)
+    // A reading taken on waking, before WHOOP synced the sleep, counts now.
+    if (fact.kind === 'sleep') food.onSleep()
     // The durable memory anchor: any archive-changing fact refreshes the
     // one-line-per-day log that the /gym skill and journal tooling read.
     if (fact.kind === 'recovery' || fact.kind === 'sleep' || fact.kind === 'cycle' || fact.kind === 'workout') {

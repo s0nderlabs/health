@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync, existsSync, readFileSync } from 'fs
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { Store } from '../src/store.js'
-import { FoodService, kcalText, outlierLimitKg, filedAsNotHis, mayNotBeHis } from '../src/food.js'
+import { FoodService, kcalText, outlierLimitKg, filedAsNotHis, mayNotBeHis, wakeAnchor, walkNotHis } from '../src/food.js'
 import {
   addDays,
   computeBaseline,
@@ -39,6 +39,7 @@ function harness(nowMs = local(2026, 11, 16, 12)) {
   const events: Array<{ cls: string; key: string; content: string; meta: Record<string, string> }> = []
   const pushes: Array<Record<string, unknown>> = []
   const meta = new Map<string, string>()
+  const sleeps: Array<{ start: string; end: string }> = []
   let now = nowMs
   const food = new FoodService({
     db: store.db,
@@ -51,9 +52,10 @@ function harness(nowMs = local(2026, 11, 16, 12)) {
       return true
     },
     broadcast: (m) => void pushes.push(m),
+    whoopSleepsSince: (since) => sleeps.filter((x) => x.end >= since),
     now: () => now,
   })
-  return { store, food, events, pushes, setNow: (ms: number) => (now = ms) }
+  return { store, food, events, pushes, sleeps, setNow: (ms: number) => (now = ms) }
 }
 
 const soto = [
@@ -1323,6 +1325,115 @@ describe('late fasted band: readings stored before the rule are re-judged (revie
     store.db.run("UPDATE body_samples SET excluded = 'not a morning reading' WHERE uuid = 'hk-mass-old18'")
     food.reclassifyWeighins()
     expect(book.bodyExcluded('hk-mass-old18')).toBeNull()
+  })
+})
+
+describe('first-wake window (Nov 30: asleep after subuh, up at noon)', () => {
+  // Synthetic weights, dates and sleeps.
+  const iso = (ms: number) => new Date(ms).toISOString()
+  const mass = (uuid: string, at: number, kg: number) => ({ uuid, ts: iso(at), kind: 'mass' as const, value: kg, source: 'Synthetic Scale' })
+  const sleep = (from: number, to: number) => ({ start: iso(from), end: iso(to) })
+  const base = (food: FoodService, setNow: (ms: number) => void) => {
+    for (const [d, v] of [[24, 77.0], [25, 77.1], [26, 76.9]] as const) {
+      setNow(local(2026, 11, d, 6))
+      food.ingestBodySamples([mass(`hk-mass-w${d}`, local(2026, 11, d, 5, 30), v)], [])
+    }
+  }
+
+  test('wakeAnchor: within 3 h after a main sleep ends (15 min slack before), never mid-sleep', () => {
+    const s = [{ start: local(2026, 11, 30, 5), end: local(2026, 11, 30, 14, 6) }]
+    expect(wakeAnchor(local(2026, 11, 30, 14, 20), s)).toBe(local(2026, 11, 30, 14, 6))
+    expect(wakeAnchor(local(2026, 11, 30, 14), s)).toBe(local(2026, 11, 30, 14, 6)) // 6 min before the recorded end
+    expect(wakeAnchor(local(2026, 11, 30, 17, 5), s)).toBe(local(2026, 11, 30, 14, 6))
+    expect(wakeAnchor(local(2026, 11, 30, 17, 10), s)).toBeNull() // past 3 h
+    expect(wakeAnchor(local(2026, 11, 30, 10), s)).toBeNull() // mid-sleep
+  })
+
+  test('a 14:20 reading 14 min after waking counts, says so, and the fasted check starts at the wake', async () => {
+    const { food, store, setNow, sleeps, events } = harness(local(2026, 11, 27, 15))
+    const book = new MealBook(store.db)
+    base(food, setNow)
+    // A meal before he slept (04:30, on this food day) never makes it "after a meal".
+    setNow(local(2026, 11, 27, 4, 40))
+    await food.logFromChat({ items: [{ name: 'sahur', kcal: 500, protein_g: 20 }], at: iso(local(2026, 11, 27, 4, 30)) })
+    sleeps.push(sleep(local(2026, 11, 27, 5), local(2026, 11, 27, 14, 6)))
+    setNow(local(2026, 11, 27, 14, 25))
+    food.ingestBodySamples([mass('hk-mass-wake', local(2026, 11, 27, 14, 20), 77.2)], [])
+    expect(book.bodyExcluded('hk-mass-wake')).toBeNull()
+    expect(events.at(-1)!.content).toContain('first reading after waking at 14:06')
+    // One eaten since waking does.
+    await food.logFromChat({ items: [{ name: 'toast', kcal: 200, protein_g: 6 }], at: iso(local(2026, 11, 27, 14, 10)) })
+    expect(book.bodyExcluded('hk-mass-wake')).toBe('after a meal')
+  })
+
+  test('an evening reading hours after waking stays "not a morning reading"; a nap is no wake', () => {
+    const { food, store, setNow, sleeps } = harness(local(2026, 11, 27, 19))
+    const book = new MealBook(store.db)
+    base(food, setNow)
+    sleeps.push(sleep(local(2026, 11, 27, 5), local(2026, 11, 27, 12)))
+    setNow(local(2026, 11, 27, 19))
+    food.ingestBodySamples([mass('hk-mass-eve', local(2026, 11, 27, 18, 30), 77.0)], [])
+    expect(book.bodyExcluded('hk-mass-eve')).toBe('not a morning reading')
+  })
+
+  test('the sleep syncs after the reading: filed pending, then counted on the sleep with one event', () => {
+    const { food, store, setNow, sleeps, events } = harness(local(2026, 11, 27, 14, 25))
+    const book = new MealBook(store.db)
+    const cfg = { ...DEFAULT_CONFIG.food, weighins_from: '2026-11-24' }
+    ;(food as unknown as { deps: { getConfig: () => typeof cfg } }).deps.getConfig = () => cfg
+    base(food, setNow)
+    sleeps.push(sleep(local(2026, 11, 26, 2), local(2026, 11, 26, 9))) // an older night is on record
+    setNow(local(2026, 11, 27, 14, 25))
+    food.ingestBodySamples([mass('hk-mass-early', local(2026, 11, 27, 14, 20), 77.2)], [])
+    expect(book.bodyExcluded('hk-mass-early')).toBe('not a morning reading')
+    expect(events.at(-1)!.content).toContain('WHOOP has not synced your sleep yet')
+    sleeps.push(sleep(local(2026, 11, 27, 5), local(2026, 11, 27, 14, 6)))
+    setNow(local(2026, 11, 27, 14, 40))
+    food.onSleep()
+    expect(book.bodyExcluded('hk-mass-early')).toBeNull()
+    const ev = events.filter((e) => e.meta.recounted === 'wake')
+    expect(ev).toHaveLength(1)
+    expect(ev[0].content).toContain('now counts as your first reading after waking at 14:06')
+    food.onSleep() // a second sleep fact (re-score) says nothing new
+    expect(events.filter((e) => e.meta.recounted === 'wake')).toHaveLength(1)
+  })
+
+  test('no date rule: a recent first-wake reading still counts once its sleep syncs', () => {
+    const { food, store, setNow, sleeps } = harness(local(2026, 11, 27, 14, 25))
+    const book = new MealBook(store.db)
+    base(food, setNow)
+    setNow(local(2026, 11, 27, 14, 25))
+    food.ingestBodySamples([mass('hk-mass-nodate', local(2026, 11, 27, 14, 20), 77.2)], [])
+    expect(book.bodyExcluded('hk-mass-nodate')).toBe('not a morning reading')
+    sleeps.push(sleep(local(2026, 11, 27, 5), local(2026, 11, 27, 14, 6)))
+    setNow(local(2026, 11, 27, 14, 40))
+    food.onSleep()
+    expect(book.bodyExcluded('hk-mass-nodate')).toBeNull()
+  })
+
+  test('friend rule: only the FIRST step-on after waking anchors; a housemate after him does not', () => {
+    const t = (d: number, h: number, mi = 0) => local(2026, 11, d, h, mi)
+    const sl = [{ start: t(20, 10), end: t(20, 17) }]
+    const row = (uuid: string, at: number, kg: number) => ({ uuid, ts: iso(at), t: at, value: kg, source: 'S400 BLE', was: null })
+    const masses = [
+      row('a', t(18, 6), 85.0), row('b', t(19, 6), 85.1), // his morning anchor
+      row('c', t(20, 17, 10), 85.2), // him, first after waking
+      row('d', t(20, 19, 17), 81.3), // housemate in the window, 3.8 kg off: never anchors
+      row('e', t(21, 6), 85.4), // his next morning: 4.1 kg off the housemate, stays his
+    ]
+    const r = walkNotHis(masses, t(18, 0), new Set(), sl)
+    expect(r.filed.has('e')).toBe(false)
+    // Control: without the sleep the same 19:17 housemate is not anchorable either; in the clock window it would file 'e'.
+    expect(walkNotHis(masses, t(18, 0), new Set(), []).filed.has('e')).toBe(false)
+  })
+
+  test('no sleep record and outside the clock windows: the old rule stands', () => {
+    const { food, store, setNow } = harness(local(2026, 11, 27, 15))
+    const book = new MealBook(store.db)
+    base(food, setNow)
+    setNow(local(2026, 11, 27, 15))
+    food.ingestBodySamples([mass('hk-mass-nosleep', local(2026, 11, 27, 14, 30), 77.2)], [])
+    expect(book.bodyExcluded('hk-mass-nosleep')).toBe('not a morning reading')
   })
 })
 
