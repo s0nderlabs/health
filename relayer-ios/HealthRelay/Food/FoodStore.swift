@@ -183,9 +183,28 @@ struct OutboxEntry: Codable, Identifiable, Equatable {
     /// in the outbox is taken at the tap, so captures keep their order and
     /// their tap time, but flush() skips it until the files are on disk.
     var staging: Int? = nil
+    /// After a failed send: not retried by the timer before this (a
+    /// foreground, a reconnect or Send now go at once). Others in the queue
+    /// still go meanwhile: one failing entry never blocks the rest.
+    var nextTry: Date? = nil
 
     /// Every staged photo, an old single-photo entry included.
     var files: [String] { photoFiles ?? photoFile.map { [$0] } ?? [] }
+}
+
+/// Something in flight that can be cut off (a URLSessionTask in the app).
+protocol FoodCancellable { func cancel() }
+extension URLSessionTask: FoodCancellable {}
+
+/// What a queued row shows (FoodStore.queueState).
+enum FoodQueueState: Equatable {
+    case preparing // photos still being written
+    /// A request is on the wire; past `stuckAfter` it reads as stuck (Send again).
+    case sending(since: Date, stuckAfter: TimeInterval)
+    /// Not sent yet (another one is going first).
+    case waiting
+    /// Tried, not sent: why; retried on its own or by Send now.
+    case failed(String)
 }
 
 final class FoodStore: ObservableObject {
@@ -198,8 +217,25 @@ final class FoodStore: ObservableObject {
     @Published var history: [FoodHistoryDay]?
     @Published var historyError: String?
 
-    private var flushing = false
+    /// The entry whose request is on the wire, and since when. A hard
+    /// deadline (watchdog) ends every send, so this can never stay set: a
+    /// request that hangs (the app suspended mid-upload, the in-app tunnel's
+    /// sockets reclaimed) used to freeze the whole outbox on "sending…".
+    @Published private(set) var inFlight: String?
+    @Published private(set) var inFlightSince: Date?
+    private var current: (id: String, token: UUID, task: FoodCancellable?)?
+    private var watchdog: DispatchWorkItem?
+    /// Send now: this entry goes next.
+    private var preferred: String?
     private var retry: DispatchWorkItem?
+    /// The network leg, swappable in tests: (request, deadline, completion).
+    var transport: (URLRequest, TimeInterval, @escaping (Data?, URLResponse?, Error?) -> Void) -> FoodCancellable = FoodStore.liveTransport
+    var isConfigured: () -> Bool = { Settings.shared.configured }
+    var urlFor: (String) -> URL? = { Settings.shared.foodURL(path: $0) }
+    /// The whole-send deadline for an entry with this many photos.
+    var deadline: (Int) -> TimeInterval = { photos in min(90 + 30 * Double(photos), 270) }
+    /// A failed send waits this long before the timer retries it.
+    var backoff: TimeInterval = 20
     /// meal id -> last seen revision, to spot an estimate landing.
     private var seenRevisions: [Int: Int] = [:]
     /// Decoded photos by daemon path. NSCache evicts under memory pressure
@@ -225,9 +261,14 @@ final class FoodStore: ObservableObject {
     private static var outboxFile: URL { dir.appendingPathComponent("outbox.json") }
     static func photoURL(_ name: String) -> URL { dir.appendingPathComponent(name) }
 
-    init() {
+    /// Tests pass persistent:false: nothing read from or written to the
+    /// app's real outbox file (a test entry must never reach his food log).
+    private let persistent: Bool
+
+    init(persistent: Bool = true) {
+        self.persistent = persistent
         try? FileManager.default.createDirectory(at: Self.dir, withIntermediateDirectories: true)
-        if let data = try? Data(contentsOf: Self.outboxFile),
+        if persistent, let data = try? Data(contentsOf: Self.outboxFile),
            let saved = try? JSONDecoder().decode([OutboxEntry].self, from: data) {
             outbox = saved.compactMap(Self.recovered)
         }
@@ -510,74 +551,198 @@ final class FoodStore: ObservableObject {
         flush()
     }
 
-    /// Drop a stuck entry by hand (swipe in the list).
+    /// Drop an entry by hand (behind a confirm in the list). One on the wire
+    /// is cut off first, so its late answer can never act on a gone entry.
     func discard(_ id: String) {
+        var cut = false
+        if let c = current, c.id == id {
+            cancelByHand(c.token)
+            cut = true
+        }
         if let e = outbox.first(where: { $0.id == id }) {
             for f in e.files { try? FileManager.default.removeItem(at: Self.photoURL(f)) }
         }
         outbox.removeAll { $0.id == id }
         persistOutbox()
+        if cut { flush() } // the rest of the queue goes on
     }
 
     /// Send everything queued, oldest first, one at a time, skipping a capture
-    /// whose photos are still being written (its staging calls flush again).
-    /// Safe to call from any trigger (capture, socket connect, foreground, timer).
+    /// whose photos are still being written (its staging calls flush again)
+    /// and one waiting out its backoff. Safe to call from any trigger
+    /// (capture, pull-to-refresh, the retry timer).
     func flush() {
-        guard !Demo.active, !flushing, let next = outbox.first(where: { $0.staging == nil }),
-              Settings.shared.configured else { return }
-        flushing = true
-        retry?.cancel()
-        // Finish the upload even if he pockets the phone right after the shot.
-        var bg: UIBackgroundTaskIdentifier = .invalid
-        bg = UIApplication.shared.beginBackgroundTask(withName: "food-upload") {
-            UIApplication.shared.endBackgroundTask(bg)
-            bg = .invalid
+        guard !Demo.active, inFlight == nil, isConfigured() else { return }
+        let now = Date()
+        // Entries for one logged meal (fixes, photo adds) go strictly in order:
+        // the daemon keeps the LAST fix it applies, so a backed-off older fix
+        // must never land after a newer one. Unrelated entries never wait.
+        var seenMeals = Set<Int>()
+        var ready: [OutboxEntry] = []
+        for e in outbox {
+            let mealId = e.kind == .meal ? nil : e.mealId
+            defer { if let m = mealId { seenMeals.insert(m) } }
+            if let m = mealId, seenMeals.contains(m) { continue }
+            if e.staging == nil, e.nextTry.map({ $0 <= now }) ?? true { ready.append(e) }
         }
-        send(next) { [weak self] outcome in
+        guard let next = ready.first(where: { $0.id == preferred }) ?? ready.first else { return scheduleRetry() }
+        preferred = nil
+        retry?.cancel()
+        let token = UUID()
+        current = (next.id, token, nil)
+        inFlight = next.id
+        inFlightSince = now
+        // Finish the upload even if he pockets the phone right after the
+        // shot; when iOS ends that grace, cut the request off rather than let
+        // it hang across the suspension (it goes again on the next foreground).
+        var bg: UIBackgroundTaskIdentifier = .invalid
+        bg = UIApplication.shared.beginBackgroundTask(withName: "food-upload") { [weak self] in
+            self?.abort(token, "interrupted (the app went to the background)", reflush: false, backoff: false)
+            if bg != .invalid {
+                UIApplication.shared.endBackgroundTask(bg)
+                bg = .invalid
+            }
+        }
+        let limit = deadline(next.files.count)
+        let task = send(next, deadline: limit) { [weak self] outcome in
             DispatchQueue.main.async {
-                guard let self = self else { return }
-                self.flushing = false
-                switch outcome {
-                case .sent:
-                    self.discard(next.id)
-                    self.refresh()
-                    self.flush()
-                case .rejected(let why):
-                    // The daemon refused the entry itself (400): retrying can
-                    // never succeed, so drop it and say why.
-                    self.error = "A queued \(next.kind == .fix ? "fix" : next.kind == .photos ? "photo add" : "meal") was refused: \(why)"
-                    self.discard(next.id)
-                    self.flush()
-                case .failed(let why):
-                    if let i = self.outbox.firstIndex(where: { $0.id == next.id }) {
-                        self.outbox[i].attempts += 1
-                        self.outbox[i].lastError = why
-                        self.persistOutbox()
-                    }
-                    self.scheduleRetry()
-                }
                 if bg != .invalid {
                     UIApplication.shared.endBackgroundTask(bg)
                     bg = .invalid
                 }
+                self?.finished(token, outcome)
             }
         }
+        if current?.token == token { current?.task = task }
+        let w = DispatchWorkItem { [weak self] in self?.abort(token, "timed out") }
+        watchdog = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + limit + 5, execute: w)
     }
 
+    /// The foreground / reconnect trigger: backoffs are lifted (the network
+    /// may be back) and everything queued goes now.
+    func retryAll() {
+        var changed = false
+        for i in outbox.indices where outbox[i].nextTry != nil {
+            outbox[i].nextTry = nil
+            changed = true
+        }
+        if changed { persistOutbox() }
+        flush()
+    }
+
+    /// Send now (the row's button): this entry goes next, at once. Whatever
+    /// is on the wire is cut off by hand (no failed attempt counted): this
+    /// entry itself is sent again, another one goes right after it. The
+    /// daemon dedupes on the entry's id, so a resend never logs twice.
+    func sendNow(_ id: String) {
+        guard let i = outbox.firstIndex(where: { $0.id == id }), outbox[i].staging == nil else { return }
+        outbox[i].nextTry = nil
+        persistOutbox()
+        preferred = id
+        if let c = current { cancelByHand(c.token) }
+        flush()
+    }
+
+    /// HR_DEMO only: show this entry on the wire since `since`.
+    func demoSending(_ id: String, since: Date) {
+        inFlight = id
+        inFlightSince = since
+    }
+
+    /// What the row for this entry shows.
+    func queueState(_ e: OutboxEntry) -> FoodQueueState {
+        if e.staging != nil { return .preparing }
+        if inFlight == e.id { return .sending(since: inFlightSince ?? Date(), stuckAfter: stuckAfter(e)) }
+        if e.attempts > 0 { return .failed(e.lastError ?? "not sent") }
+        return .waiting
+    }
+
+    /// When a send on the wire starts to read as stuck: half its deadline, so
+    /// a slow six-photo upload is never cut off while it is still healthy.
+    func stuckAfter(_ e: OutboxEntry) -> TimeInterval { deadline(e.files.count) / 2 }
+
+    /// A hand action (Send again, Discard) cuts the send off: not a failure,
+    /// so no attempt is counted and nothing is written; the caller goes on.
+    private func cancelByHand(_ token: UUID) {
+        guard let c = current, c.token == token else { return }
+        rlog("food: send \(c.id.prefix(8)) cut off by hand")
+        current = nil
+        watchdog?.cancel()
+        watchdog = nil
+        inFlight = nil
+        inFlightSince = nil
+        c.task?.cancel()
+    }
+
+    /// End the send `token` as failed without waiting for its answer, then
+    /// cut the request off (its late completion finds a newer token and is
+    /// ignored).
+    private func abort(_ token: UUID, _ why: String, reflush: Bool = true, backoff: Bool = true) {
+        guard let c = current, c.token == token else { return }
+        rlog("food: send \(c.id.prefix(8)) \(why)")
+        finished(token, .failed(why), reflush: reflush, backoff: backoff)
+        c.task?.cancel()
+    }
+
+    /// One send's outcome, applied once (a watchdog abort and the real answer
+    /// can race: the first one wins).
+    private func finished(_ token: UUID, _ outcome: Outcome, reflush: Bool = true, backoff: Bool = true) {
+        guard let c = current, c.token == token else { return }
+        current = nil
+        watchdog?.cancel()
+        watchdog = nil
+        inFlight = nil
+        inFlightSince = nil
+        let entry = outbox.first(where: { $0.id == c.id })
+        switch outcome {
+        case .sent:
+            discard(c.id)
+            refresh()
+        case .rejected(let why):
+            // The daemon refused the entry itself (400): retrying can never
+            // succeed, so drop it and say why.
+            let kind = entry?.kind
+            error = "A queued \(kind == .fix ? "fix" : kind == .photos ? "photo add" : "meal") was refused: \(why)"
+            discard(c.id)
+        case .failed(let why):
+            if let i = outbox.firstIndex(where: { $0.id == c.id }) {
+                outbox[i].attempts += 1
+                outbox[i].lastError = why
+                outbox[i].nextTry = backoff ? Date().addingTimeInterval(self.backoff) : nil
+                persistOutbox()
+            }
+        }
+        if reflush { flush() }
+    }
+
+    /// Wake for the earliest backoff still pending (none: nothing to do).
     private func scheduleRetry() {
         retry?.cancel()
+        guard let due = outbox.filter({ $0.staging == nil }).compactMap(\.nextTry).min() else { return }
         let work = DispatchWorkItem { [weak self] in self?.flush() }
         retry = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(1, due.timeIntervalSinceNow), execute: work)
     }
 
     private enum Outcome { case sent, rejected(String), failed(String) }
 
-    private func send(_ e: OutboxEntry, done: @escaping (Outcome) -> Void) {
+    /// The live network leg: the current route's session, with this send's
+    /// own limits (never the WebSocket's year-long resource timeout).
+    static func liveTransport(_ req: URLRequest, _ deadline: TimeInterval,
+                              _ done: @escaping (Data?, URLResponse?, Error?) -> Void) -> FoodCancellable {
+        let cfg = Settings.shared.sessionConfiguration()
+        cfg.timeoutIntervalForRequest = 60
+        cfg.timeoutIntervalForResource = deadline
+        return TailnetTunnel.send(req, configuration: cfg, completion: done)
+    }
+
+    @discardableResult
+    private func send(_ e: OutboxEntry, deadline: TimeInterval, done: @escaping (Outcome) -> Void) -> FoodCancellable? {
         let path = e.kind == .fix ? "/meal/fix" : e.kind == .photos ? "/meal/photos" : "/meal"
-        guard let url = Settings.shared.foodURL(path: path) else {
+        guard let url = urlFor(path) else {
             done(.failed("not configured"))
-            return
+            return nil
         }
         var body: [String: Any] = [:]
         switch e.kind {
@@ -587,7 +752,10 @@ final class FoodStore: ObservableObject {
             if let note = e.note { body["note"] = note }
             // Always the array form, in his order (the daemon takes body.photos
             // or the old body.photo; an old single-photo entry goes as [one]).
-            guard let photos = Self.encodedPhotos(e) else { return done(.rejected("photo file missing")) }
+            guard let photos = Self.encodedPhotos(e) else {
+                done(.rejected("photo file missing"))
+                return nil
+            }
             if !photos.isEmpty { body["photos"] = photos }
         case .fix:
             body["meal_id"] = e.mealId ?? 0
@@ -595,14 +763,17 @@ final class FoodStore: ObservableObject {
         case .photos:
             body["meal_id"] = e.mealId ?? 0
             body["client_id"] = e.id
-            guard let photos = Self.encodedPhotos(e) else { return done(.rejected("photo file missing")) }
+            guard let photos = Self.encodedPhotos(e) else {
+                done(.rejected("photo file missing"))
+                return nil
+            }
             body["photos"] = photos
         }
         var req = URLRequest(url: url, timeoutInterval: 60)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "content-type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        Settings.shared.send(req) { data, response, err in
+        return transport(req, deadline) { data, response, err in
             if let err = err {
                 done(.failed(err.localizedDescription))
                 return
@@ -629,6 +800,7 @@ final class FoodStore: ObservableObject {
     }
 
     private func persistOutbox() {
+        guard persistent else { return }
         if let data = try? JSONEncoder().encode(outbox) {
             try? data.write(to: Self.outboxFile, options: .atomic)
         }

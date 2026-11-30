@@ -699,3 +699,42 @@ describe('Nov 22 review findings', () => {
     expect(sameMuteTarget(muteRuleFrom({ keyword: long }), muteTarget({ keyword: long }))).toBe(true)
   })
 })
+
+describe('Plasma balance gap (Nov 30 2026: a payment push iOS never delivered)', () => {
+  // Synthetic amounts, his real Plasma formats.
+  const post = (money: MoneyService, title: string, body: string, ts: string) =>
+    money.ingest({ app: 'Plasma One', title, body, ts, client_id: `cid-${ts.replace(/\D/g, '')}` }, 'app')
+
+  test('a missed payment shows up on the next notification as a gap; a consistent chain says nothing', () => {
+    const h = harness(Date.parse('2026-11-30T12:00:00Z'))
+    post(h.money, 'Received $136.00', 'From: 0x000...588b. Balance: $138.18.', '2026-11-28T12:23:00Z')
+    post(h.money, 'Tokopedia', 'Paid 2,398,500 IDR ($133.45) at Tokopedia.\nBalance: $4.73.', '2026-11-29T08:08:05Z')
+    expect(h.events.at(-1)!.content).not.toContain('BALANCE GAP')
+    expect(h.events.at(-1)!.meta.balance_gap_usd).toBeUndefined()
+    // The $0.57 tip at 15:26 never arrived; the next payment's balance gives it away.
+    post(h.money, 'Gojek', 'Paid 20,000 IDR ($1.12) at Gojek. Balance: $3.04.', '2026-11-30T05:00:00Z')
+    const e = h.events.at(-1)!
+    expect(e.meta.balance_gap_usd).toBe('0.57')
+    expect(e.content).toContain('BALANCE GAP: $0.57 less than the notifications since Tokopedia')
+    expect(e.content).toContain('a payment notification was probably missed')
+  })
+
+  test('more money than explained = a missed deposit; an unknown movement in between = no verdict', () => {
+    const h = harness(Date.parse('2026-11-30T12:00:00Z'))
+    post(h.money, 'Tokopedia', 'Paid 100,000 IDR ($5.60) at Tokopedia. Balance: $10.00.', '2026-11-29T08:00:00Z')
+    post(h.money, 'GoPay', 'Paid 50,000 IDR ($2.80) at GoPay. Balance: $27.20.', '2026-11-29T09:00:00Z')
+    expect(h.events.at(-1)!.meta.balance_gap_usd).toBe('-20.00')
+    expect(h.events.at(-1)!.content).toContain('a deposit or refund notification was probably missed')
+    // A conversion (amount direction unknown) between two balances: no verdict.
+    post(h.money, 'You converted: $10.09', 'Balance: $37.29', '2026-11-29T10:00:00Z')
+    post(h.money, 'GoPay', 'Paid 50,000 IDR ($2.80) at GoPay. Balance: $34.49.', '2026-11-29T11:00:00Z')
+    expect(h.events.at(-1)!.meta.balance_gap_usd).toBeUndefined()
+  })
+
+  test('cent rounding is not a gap', () => {
+    const h = harness(Date.parse('2026-11-30T12:00:00Z'))
+    post(h.money, 'Tokopedia', 'Paid 100,000 IDR ($5.60) at Tokopedia. Balance: $10.00.', '2026-11-29T08:00:00Z')
+    post(h.money, 'GoPay', 'Paid 50,000 IDR ($2.80) at GoPay. Balance: $7.21.', '2026-11-29T09:00:00Z')
+    expect(h.events.at(-1)!.meta.balance_gap_usd).toBeUndefined()
+  })
+})

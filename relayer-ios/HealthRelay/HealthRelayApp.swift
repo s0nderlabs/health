@@ -51,7 +51,7 @@ struct HealthRelayApp: App {
     /// Everything queued for the daemon, in one place: called on foreground
     /// and on every socket reconnect, so a new outbound courier is wired once.
     private func resyncOutbound() {
-        food.flush() // meals / fixes captured offline
+        food.retryAll() // meals / fixes captured offline (backoffs lifted: the network may be back)
         LiftStore.shared.flush() // lift clips that failed or lost their task
         LiftProbe.shared.reconcile()
         MoneyOutbox.shared.flush() // money notifications queued while offline
@@ -91,7 +91,23 @@ struct HealthRelayApp: App {
             if let mode = ProcessInfo.processInfo.environment["HR_DEMO_FOOD"] {
                 food.day = DemoFood.day(mode)
                 if let q = ProcessInfo.processInfo.environment["HR_DEMO_FOOD_QUEUED"] {
-                    if q == "add" {
+                    if q == "states" || q == "sending" {
+                        // The row's states (Nov 30 2026): one on the wire
+                        // (fresh, or stuck past 30 s with Send again), one
+                        // that timed out (Send now), one not tried yet.
+                        let one = ["demo-s1-0.jpg"]
+                        let two = (0..<2).map { "demo-s2-\($0).jpg" }
+                        for (i, n) in (one + two).enumerated() {
+                            try? FoodStore.prepare(DemoFood.plate(80 + i))?.write(to: FoodStore.photoURL(n), options: .atomic)
+                        }
+                        food.outbox = [
+                            OutboxEntry(id: "demo-s1", kind: .meal, createdAt: Date().addingTimeInterval(-300), photoFiles: one),
+                            OutboxEntry(id: "demo-s2", kind: .meal, createdAt: Date().addingTimeInterval(-200), note: "nasi padang, rendang + daun singkong",
+                                        photoFiles: two, attempts: 1, lastError: "timed out"),
+                            OutboxEntry(id: "demo-s3", kind: .meal, createdAt: Date().addingTimeInterval(-100), note: "es teh manis"),
+                        ]
+                        food.demoSending("demo-s1", since: Date().addingTimeInterval(q == "states" ? -75 : -3))
+                    } else if q == "add" {
                         // Two photos on their way to the 08:40 latte (meal 1).
                         let names = (0..<2).map { "demo-a-\($0).jpg" }
                         for (i, n) in names.enumerated() {

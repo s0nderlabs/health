@@ -477,7 +477,9 @@ struct FoodView: View {
                     .padding(.horizontal, 2)
             }
             ForEach(queued.reversed()) { e in
-                QueuedRow(entry: e) { store.discard(e.id) }
+                QueuedRow(entry: e, state: store.queueState(e),
+                          sendNow: { store.sendNow(e.id) },
+                          discard: { store.discard(e.id) })
             }
             ForEach(meals) { meal in
                 Button { detail = meal } label: {
@@ -595,12 +597,33 @@ struct MealRow: View {
 
 struct QueuedRow: View {
     let entry: OutboxEntry
+    let state: FoodQueueState
+    var sendNow: () -> Void
     var discard: () -> Void
     /// Decoded once per row, downsampled to the 54 pt tile, off the main
     /// thread: never re-read from disk on every render.
     @State private var thumb: UIImage?
+    @State private var confirmDiscard = false
 
     var body: some View {
+        Group {
+            if case .sending = state {
+                // Ticks only while sending, so "still sending" and its button can appear.
+                TimelineView(.periodic(from: .now, by: 5)) { ctx in row(now: ctx.date) }
+            } else {
+                row(now: Date())
+            }
+        }
+        .confirmationDialog(
+            photoCount > 0 ? "Delete this capture? The photo\(photoCount == 1 ? " is" : "s are") not on the Mac yet." : "Delete this note? It is not on the Mac yet.",
+            isPresented: $confirmDiscard, titleVisibility: .visible
+        ) {
+            Button("Delete", role: .destructive, action: discard)
+            Button("Keep", role: .cancel) {}
+        }
+    }
+
+    private func row(now: Date) -> some View {
         HStack(spacing: 13) {
             Group {
                 if let img = thumb {
@@ -622,15 +645,30 @@ struct QueuedRow: View {
                     .font(Theme.rounded(15.5, .semibold))
                     .foregroundStyle(Theme.textSecondary)
                     .lineLimit(2)
-                Text(entry.attempts == 0 ? "sending…" : "queued, sends when online")
+                Text(status(now: now))
                     .font(.system(size: 12))
                     .foregroundStyle(Theme.textTertiary)
-                    .lineLimit(1)
+                    .lineLimit(2)
+                    .accessibilityIdentifier("queued.status")
             }
             Spacer(minLength: 6)
-            Image(systemName: entry.attempts == 0 ? "arrow.up.circle" : "clock.arrow.circlepath")
-                .font(.system(size: 16))
-                .foregroundStyle(Theme.textTertiary)
+            if canSend(now: now) {
+                Button(action: sendNow) {
+                    Text(isSending ? "Send again" : "Send now")
+                        .font(.system(size: 13, weight: .semibold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Theme.accent.opacity(0.14), in: Capsule())
+                        .overlay(Capsule().stroke(Theme.accent.opacity(0.35), lineWidth: 1))
+                        .foregroundStyle(Theme.accent)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("queued.sendNow")
+            } else {
+                Image(systemName: isSending ? "arrow.up.circle" : "hourglass")
+                    .font(.system(size: 16))
+                    .foregroundStyle(Theme.textTertiary)
+            }
         }
         .padding(12)
         .glassCard(cornerRadius: 20)
@@ -641,11 +679,58 @@ struct QueuedRow: View {
                 UIImage(contentsOfFile: url.path)?.preparingThumbnail(of: CGSize(width: 162, height: 162))
             }.value
         }
+        .onAppear {
+            // HR_DEMO_FOOD_CONFIRM=<entry id>: open its delete confirm (mock only).
+            if Demo.active, ProcessInfo.processInfo.environment["HR_DEMO_FOOD_CONFIRM"] == entry.id { confirmDiscard = true }
+        }
         .contextMenu {
-            Button(role: .destructive, action: discard) {
+            if canSend(now: Date()) {
+                Button(action: sendNow) {
+                    Label("Send now", systemImage: "arrow.up.circle")
+                }
+            }
+            Button(role: .destructive) { confirmDiscard = true } label: {
                 Label("Discard", systemImage: "trash")
             }
         }
+    }
+
+    private var isSending: Bool {
+        if case .sending = state { return true }
+        return false
+    }
+
+    /// Send now on a failed or waiting entry; Send again on one stuck on the wire.
+    private func canSend(now: Date) -> Bool {
+        switch state {
+        case .preparing: return false
+        case .sending(let since, let stuck): return now.timeIntervalSince(since) >= stuck
+        case .waiting, .failed: return true
+        }
+    }
+
+    private func status(now: Date) -> String {
+        switch state {
+        case .preparing:
+            return "preparing…"
+        case .sending(let since, let stuck):
+            return now.timeIntervalSince(since) >= stuck ? "still sending…" : "sending…"
+        case .waiting:
+            return "waiting to send"
+        case .failed(let why):
+            return "not sent: \(Self.plain(why))"
+        }
+    }
+
+    /// The failure in his words, not URLSession's.
+    static func plain(_ why: String) -> String {
+        let w = why.lowercased()
+        if w.contains("timed out") { return "Mac took too long" }
+        if w.contains("interrupted") || w.contains("background") { return "app closed mid-send" }
+        if w.contains("offline") || w.contains("not connected") || w.contains("network connection was lost") { return "no connection" }
+        if w.contains("could not connect") || w.contains("cannot connect") || w.contains("refused") { return "Mac unreachable" }
+        if w.hasPrefix("http ") { return "Mac answered \(why.dropFirst(5))" }
+        return why
     }
 
     /// While staging, the photos it WILL carry (the files land a beat later).

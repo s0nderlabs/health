@@ -680,6 +680,55 @@ export interface MoneyRow extends MoneyParse {
   via: string
 }
 
+// ── balance gap (Plasma, Nov 30 2026) ─────────────────────────────
+
+/** A row's signed USD effect on its wallet balance; null = unknown. */
+function usdDelta(r: Pick<MoneyRow, 'kind' | 'amount' | 'currency' | 'amount_alt' | 'alt_currency'>): number | null {
+  const sign = r.kind === 'payment' || r.kind === 'transfer_out' ? -1 : r.kind === 'incoming' || r.kind === 'refund' ? 1 : null
+  if (sign == null) return null
+  const usd = r.currency === 'USD' ? r.amount : r.alt_currency === 'USD' ? r.amount_alt : null
+  return usd == null ? null : sign * usd
+}
+
+/** Kinds that move money in or out of the wallet (a promo, a bill or a
+ *  decline moves none). */
+const MOVES = new Set(['payment', 'transfer_out', 'incoming', 'refund', 'trade', 'topup', 'internal', 'unknown'])
+
+/** Cent rounding on both sides (the alt-currency amount and the balance) can
+ *  leave a cent or two: below this a gap is noise. */
+export const BALANCE_GAP_MIN_USD = 0.015
+
+/**
+ * A wallet whose notifications carry the balance after (Plasma One): the
+ * balance should follow from the last one that carried it, plus or minus
+ * every notified movement since. When it does not, a notification was
+ * missed (Nov 30 2026: iOS ran the Shortcuts automation once for a payment
+ * and a low-balance warning posted in the same instant; the payment never
+ * arrived). Positive gap = less money than the notifications explain (a
+ * missed payment); negative = more (a missed deposit or refund). Null when
+ * it cannot be judged: no earlier balance, or a movement in between (or this
+ * one) whose USD amount is unknown.
+ * `earlier` = the same app's rows before this one, newest first.
+ */
+export function balanceGap(cur: MoneyRow, earlier: readonly MoneyRow[]): { gap: number; anchor: MoneyRow } | null {
+  if (cur.balance_after == null || cur.balance_currency !== 'USD') return null
+  const own = usdDelta(cur)
+  if (own == null) return null
+  let sum = own
+  for (const r of earlier) {
+    // The anchor: the latest earlier balance (its own movement is already in it).
+    if (r.balance_after != null && r.balance_currency === 'USD') {
+      const gap = Math.round((r.balance_after + sum - cur.balance_after) * 100) / 100
+      return Math.abs(gap) >= BALANCE_GAP_MIN_USD ? { gap, anchor: r } : null
+    }
+    if (!MOVES.has(r.kind)) continue
+    const d = usdDelta(r)
+    if (d == null) return null
+    sum += d
+  }
+  return null
+}
+
 export class MoneyBook {
   constructor(private db: Database) {}
 
@@ -706,6 +755,15 @@ export class MoneyBook {
     )
     const row = this.db.query('SELECT * FROM money_notifs WHERE dedupe = ?').get(r.dedupe) as MoneyRow
     return { row, isNew: true }
+  }
+
+  /** The same app's rows before this one (by posted time, then id), newest first. */
+  earlierSameApp(r: MoneyRow, limit = 50): MoneyRow[] {
+    return this.db
+      .query(
+        'SELECT * FROM money_notifs WHERE app = ? AND id != ? AND (posted_at < ? OR (posted_at = ? AND id < ?)) ORDER BY posted_at DESC, id DESC LIMIT ?',
+      )
+      .all(r.app, r.id, r.posted_at, r.posted_at, r.id, limit) as MoneyRow[]
   }
 
   recent(sinceIso: string): MoneyRow[] {
@@ -892,6 +950,12 @@ export class MoneyService {
           ? ' SUSPECT: incoming token not on the known list (likely a spam / scam airdrop). Not income. Do not interact with it or visit links it carries.'
           : ''
     const raw = `Raw: "${r.title ? `${r.title}: ` : ''}${r.body.replace(/\s+/g, ' ')}".`
+    const g = r.kind !== 'promo' && /plasma/i.test(r.app) ? balanceGap(r, this.book.earlierSameApp(r)) : null
+    const gapNote = g
+      ? ` BALANCE GAP: ${fmtAmount(Math.abs(g.gap), 'USD')} ${g.gap > 0 ? 'less' : 'more'} than the notifications since ${g.anchor.merchant ?? g.anchor.counterparty ?? g.anchor.title ?? 'the last one'} ` +
+        `(${fmtAmount(g.anchor.balance_after, 'USD')} after it, ${new Date(g.anchor.occurred_at ?? g.anchor.posted_at).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}) explain: ` +
+        `${g.gap > 0 ? 'a payment' : 'a deposit or refund'} notification was probably missed. Ask him, or check the ${r.app} app; something he already booked by hand needs no new entry.`
+      : ''
     if (r.kind === 'promo') {
       return {
         content:
@@ -902,7 +966,7 @@ export class MoneyService {
     }
     return {
       content:
-        `${r.app} at ${when}: ${what}.${balance}${flag}${trust} ${raw} ` +
+        `${r.app} at ${when}: ${what}.${balance}${gapNote}${flag}${trust} ${raw} ` +
         `Run the /budget alert flow for this transaction (money notif #${r.id}).`,
       meta: {
         class: 'money.notif',
@@ -915,6 +979,7 @@ export class MoneyService {
         ...(r.balance_after != null ? { balance_after: String(r.balance_after), balance_currency: r.balance_currency ?? '' } : {}),
         parser: r.parser,
         ...(r.flag ? { flag: r.flag } : {}),
+        ...(g ? { balance_gap_usd: g.gap.toFixed(2) } : {}),
       },
     }
   }

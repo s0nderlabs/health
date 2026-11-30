@@ -100,9 +100,20 @@ final class MoneyOutbox {
             flushing = true
             return true
         }) else { return }
-        defer { queue.sync { flushing = false } }
-        while Date().timeIntervalSince(start) < seconds {
-            guard let next = queue.sync(execute: { entries.first }) else { return }
+        // Every exit releases the flag inside the critical section that
+        // decided to stop (enqueue appends under it too). Releasing it later,
+        // in a defer, left a gap: an entry queued in it found the flag still
+        // set, so its own flush gave up, and it waited for the next reconnect
+        // or foreground.
+        while true {
+            let next: Entry? = queue.sync {
+                guard let first = entries.first, Date().timeIntervalSince(start) < seconds else {
+                    flushing = false
+                    return nil
+                }
+                return first
+            }
+            guard let next = next else { return }
             let outcome = await send(next)
             switch outcome {
             case .sent, .rejected:
@@ -113,6 +124,7 @@ final class MoneyOutbox {
                     persist()
                 }
             case .failed:
+                queue.sync { flushing = false }
                 return // keep it; next trigger retries
             }
         }

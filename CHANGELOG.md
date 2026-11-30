@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.25.0 - 2026-11-30 (app 0.23.0)
+
+### Fixed
+
+- **A meal photo can no longer get stuck on "sending…".** Every upload from
+  the phone now has a hard deadline (90 s plus 30 s per photo, at most
+  270 s); a send that never answers ends as "not sent" with the photo kept.
+  When iOS ends the app's background time mid-upload, the send is cut off
+  and goes again on the next foreground, instead of hanging across the
+  suspension. Food sends no longer inherit the live socket's year-long
+  timeout.
+- **Money notifications queued in a flush's last moment send at once.** The
+  phone's money outbox released its lock after checking the queue, so an
+  entry that landed in between waited for the next reconnect.
+
+### Added
+
+- **Send now on a queued capture.** The row says what is happening
+  ("sending…", "still sending…", "not sent: Mac took too long", "waiting to
+  send") and offers Send now, or Send again once a send has run past half
+  its deadline. It goes at once (whatever is on the wire is paused and goes
+  right after, no failed attempt counted); the daemon dedupes on the
+  capture's id, so a resend never logs twice. A failed capture no longer
+  holds up the ones behind it; fixes and photo adds for one meal still go in
+  order. Discard now asks first ("The photos are not on the Mac yet").
+- **Plasma balance gap.** A Plasma One notification's balance must follow
+  from the last one plus the notified movements since; when it does not,
+  the event says so (`balance_gap_usd`): a payment (or deposit) notification
+  was probably missed. iOS can skip one of two pushes posted in the same
+  instant.
+
 ## 0.24.0 - 2026-11-30
 
 ### Added

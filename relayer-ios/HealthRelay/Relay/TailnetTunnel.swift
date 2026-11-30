@@ -115,11 +115,14 @@ final class TailnetTunnel {
 
     /// Same as fetch, for a full request (method + body): one task on a
     /// throwaway session, on the route current at call time.
+    @discardableResult
     static func send(_ request: URLRequest, configuration: URLSessionConfiguration,
-                     completion: @escaping (Data?, URLResponse?, Error?) -> Void) {
+                     completion: @escaping (Data?, URLResponse?, Error?) -> Void) -> URLSessionDataTask {
         let session = URLSession(configuration: configuration)
-        session.dataTask(with: request, completionHandler: completion).resume()
+        let task = session.dataTask(with: request, completionHandler: completion)
+        task.resume()
         session.finishTasksAndInvalidate()
+        return task
     }
 
     /// One GET on a throwaway session. Per fetch, never URLSession.shared, so

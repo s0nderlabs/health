@@ -11,7 +11,7 @@ import { DB_PATH } from './config.js'
 import { existsSync } from 'fs'
 import { readPhotoFiles } from './photos.js'
 
-const VERSION = '0.24.0'
+const VERSION = '0.25.0'
 
 const INSTRUCTIONS = `
 health: WHOOP recovery, sleep, and strain as a live channel. The daemon on this
@@ -357,6 +357,12 @@ fold it in silently. If he says it was a real transaction, believe him. A
 sender or phrase that keeps leaking: health__money {action:'mute', app?,
 keyword?, mode?} (silent = stored, no event; drop = nothing stored), and
 {action:'unmute', app?, keyword?} removes it.
+meta balance_gap_usd (Plasma One): this notification's balance does not
+follow from the last balance plus the notified movements since. Positive =
+a payment notification was probably missed (iOS can skip one of two pushes
+posted in the same instant), negative = a missed deposit or refund. Mention
+it once in the /budget flow and ask; never book a guessed amount, and an
+amount he already booked by hand needs no new entry.
 
 Tools: health__read (today + plan_today), health__trend (multi-day),
 health__workout_intent (user says they are starting a workout NOW; WHOOP
